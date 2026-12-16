@@ -20,6 +20,12 @@ Not yet car-tested.
 - The skip-key hooks are not set on an unsupported HmiMain (voice button only);
   "cicaalive not ours runs" is logged once per pid.
 
+### Polish
+
+- Polish texts (status, buttons, screen modes) when the CIC language is Polish
+  (mmi.language 18, not yet car-checked). Polish letters need the UTF-16 path
+  (BasicString<ushort>); the Latin-1 fallback would show most of them as '?'.
+
 ## 1.1.2 (2026-11-26)
 
 Based on PR #23 (@dertechnikfrea) with review fixes. Not yet car-tested as a

@@ -185,7 +185,7 @@ struct UiGuard {
  * they are sent as UTF-16 through updateModel(unsigned, const BasicString<ushort>&)
  * (approach from PR #38 by 0lfu). The BasicString<ushort> constructor/destructor come
  * from dlsym; without them the char* call gets Latin-1 bytes (the accents of
- * es/de/fr/it/nl/pt still show) and '?' for anything else. */
+ * es/de/fr/it/nl/pt still show) and '?' for anything else (most Polish letters). */
 typedef void (*U16Ctor)(void*, const unsigned short*);
 typedef void (*U16Dtor)(void*);
 static struct { U16Ctor ctor; U16Dtor dtor; } g_u16;   /* .bss: 0 until u16_init() */
