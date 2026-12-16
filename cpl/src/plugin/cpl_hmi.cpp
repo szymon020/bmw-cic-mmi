@@ -1495,7 +1495,8 @@ static int iba_queue() {
 
 /* libcicplay writes the ring that cicaalive reads, and decoder 3, only while the route is ours:
  * from the audio 0x80 request (after the busy checks) until the player stops. The
- * lock file says the same to anything else that looks (AAPlugin does not). */
+ * lock file says the same to anything else that looks (AAPlugin refuses to start while it exists). A lock left by an
+ * HmiMain that died with the route held is removed in cpl_create (CPPlugin.cpp), before this process can hold one. */
 static int g_route_on = 0;
 static void route_set(int on) {
     if (on == g_route_on) return;
