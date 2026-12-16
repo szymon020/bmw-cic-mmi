@@ -2,6 +2,7 @@
 
 CPPlugin and libcicplay: wired and wireless Apple CarPlay on the CIC HIGH head unit (QNX 6.3.2, SH4), with its
 installer and the stick's settings. It is installed by its own USB stick and leaves Android Auto (`../aa/`) alone.
+Each plugin links its own patched DSP image: CarPlay replaces Android Auto's link, never while AA's video runs.
 
 ## Getting the sources
 
