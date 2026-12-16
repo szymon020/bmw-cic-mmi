@@ -1195,13 +1195,25 @@ static int live_foreign() {
 /* CarPlay (CPPlugin) holds the CIC's video route or its cicaalive feeds the DSP: AA must
  * not start (no Connect, no DSP relink, no display start) until it is disconnected. */
 static int carplay_active() {
+    static volatile int s_said = 0;   /* pid last logged: the aux thread asks every 2 s */
     if (file_exists(AAP_CPL_ROUTE)) return 1;
     int other = live_foreign();
-    if (other) { alog_val("cicaalive not ours runs, pid", other); return 1; }
-    return 0;
+    if (other != s_said) { s_said = other; if (other) alog_val("cicaalive not ours runs, pid", other); }
+    return other != 0;
 }
 static const char kMsgCarPlay[] = "CarPlay active - disconnect it first";
 static volatile int g_dsp_link = 0;   /* dsp_patch_ensure() of this session: 1, 0 or -1 (CarPlay) */
+static volatile int g_cpl_note = 0;   /* AA display refused for CarPlay: status shows kMsgCarPlay */
+static volatile int g_live_kick = 0;  /* Connect while AA runs: poll thread starts the display again */
+/* Before every AA display start, on the poll thread (dspload may reboot the DSP, up to
+ * 22 s): CarPlay not active and the patched DSP linked again (the link may have been
+ * replaced by CarPlay's since the last start). 1 = go on (also when the link failed:
+ * stock DSP, as before), 0 = refused for CarPlay. */
+static int display_start_ok() {
+    if (carplay_active()) { g_dsp_link = -1; return 0; }
+    g_dsp_link = dsp_patch_ensure();
+    return g_dsp_link >= 0;
+}
 static void status_show(bmw::PluginApp* app, const char* aa) {
     char line[400], v[160];
     pthread_mutex_lock(g_auto_mtx); copy_str(v, g_auto_text, sizeof v); pthread_mutex_unlock(g_auto_mtx);
@@ -1215,22 +1227,26 @@ static void keys_restore();
 static void* aa_poll_thread(void*) {
     bmw::PluginApp* app = g_app;
     char st[96];
-    int live_req = 0, cpl_note = 0;
-    g_live_user = 1; keymap_load();
+    int live_req = 0;
+    g_live_user = 1; g_cpl_note = 0; g_live_kick = 0; keymap_load();
     alog("=== AA session ===");
     g_dsp_link = dsp_patch_ensure();
-    if (g_dsp_link < 0) { cpl_note = 1; g_live_user = 0; }
+    if (g_dsp_link < 0) { g_cpl_note = 1; g_live_user = 0; }
     else if (!g_dsp_link) { ui(app, MODEL_STATUS, "Could not load the patched DSP (reinstall)"); }
     while (app) {
         sleep(1);
-        if (cpl_note && g_live_user) cpl_note = 0;      /* Connect pressed again: tried again below */
-        if (cpl_note) ui(app, MODEL_STATUS, kMsgCarPlay);
+        if (g_cpl_note && g_live_user) g_cpl_note = 0;  /* Connect pressed again: tried again below */
+        if (g_cpl_note) ui(app, MODEL_STATUS, kMsgCarPlay);
         else status_show(app, snap(g_aa_status(), st, sizeof st));
         int proj = g_aa_proj ? g_aa_proj() : 1;
         int want = g_live_user && proj;
-        if (want && !live_req && live_video_ready()) {
-            if (g_dsp_link < 0) g_dsp_link = dsp_patch_ensure();   /* CarPlay was active at the start */
-            if (g_dsp_link < 0) { cpl_note = 1; g_live_user = 0; alog("CarPlay active -> no AA display"); }
+        int kick = g_live_kick;
+        g_live_kick = 0;
+        /* Every start (first one, Connect, focus back, key resume): CarPlay and the DSP link
+           are checked again. Connect while the display is requested but not up (request
+           dropped while the worker was still closing): ask again. */
+        if (want && (!live_req || (kick && !g_live_disp)) && live_video_ready()) {
+            if (!display_start_ok()) { g_live_user = 0; g_cpl_note = 1; alog("CarPlay active -> no AA display"); }
             else { live_req = 1; alog("AA video -> start display"); auto_request(1); }
         } else if (!want && live_req) {
             live_req = 0; alog(proj ? "user left AA -> stop display" : "AA exit -> stop display");
@@ -1241,7 +1257,7 @@ static void* aa_poll_thread(void*) {
     if (live_req) { alog("AA ended -> stop display"); auto_request(4); }
     keys_restore();               /* skip keys + voice button back to the CIC (or to CarPlay's next session) */
     char rs[160]; snap(g_aa_result(), rs, sizeof rs);
-    if (cpl_note) ui(app, MODEL_STATUS, kMsgCarPlay);
+    if (g_cpl_note) ui(app, MODEL_STATUS, kMsgCarPlay);
     else status_show(app, rs[0] ? rs : snap(g_aa_status(), st, sizeof st));
     g_aa_polling = 0;
     return 0;
@@ -1255,13 +1271,19 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
     status_line(app);
     location_activate(app);
     if (g_aa_polling) {             /* AA running in background -> bring it back */
+        if (carplay_active()) {
+            alog("Connect: CarPlay active -> no AA display");
+            g_live_user = 0; g_cpl_note = 1;   /* this order: the poll thread clears the note while g_live_user is 1 */
+            ui(app, MODEL_STATUS, kMsgCarPlay);
+            return true;
+        }
         g_live_user = 1;
         if (g_aa_proj && !g_aa_proj() && g_aa_project) g_aa_project();
-        /* Start the display right here as well: if the poll thread's earlier request was
-           dropped (worker still closing after a quick OPTION -> Connect), pressing Connect
-           again now always brings AA back. auto_request() ignores it while busy.
-           Not while the DSP link was refused for CarPlay: the poll thread tries it again. */
-        if (!g_live_disp && g_dsp_link >= 0 && live_video_ready()) auto_request(1);
+        /* The display is started by the poll thread, not here: it checks CarPlay and the
+           DSP link again first (dspload may reboot the DSP, too long for the HMI thread).
+           If its earlier request was dropped (worker still closing after a quick OPTION ->
+           Connect), the kick makes it ask again, so Connect always brings AA back. */
+        g_live_kick = 1;
         return true;
     }
     if (auto_busy_control() || g_iba.owns_resources() || g_iba_layer || g_iba_source_changed) {
@@ -1597,12 +1619,16 @@ static void ptt_restore() {
  * tried again (CarPlay may have given them back since the last try). */
 static void keys_install() {
     KeysGuard lock;
-    iba_profile_select();                                  /* iba_a() needs the build profile */
+    void* self = dlopen(0, 2);
+    if (!iba_profile_select()) {                           /* iba_a() needs the build profile */
+        alog("keys: HmiMain not supported, no skip-key hook");
+        ptt_install(self);                                 /* needs no HmiMain profile */
+        return;
+    }
     if (!g_keys_xlat) {                                    /* this HmiMain build, once */
         for (int k = 0; k < 2; ++k) { g_kh[k].orig = iba_a(g_kh[k].orig); g_kh[k].getter = iba_a(g_kh[k].getter); }
         g_keys_xlat = 1;
     }
-    void* self = dlopen(0, 2);
     for (int k = 0; k < 2; ++k) {
         KeyHook& h = g_kh[k];
         if (h.slot) continue;                              /* still ours */

@@ -166,10 +166,12 @@ int main(int argc, char **argv)
         if (!linked(argv[2])) { printf("DSP_ALREADY_LINKED\n"); return 0; }
         /* ORIG linked to another image (CarPlay's dspload links its own): remove that
            link first, so the size check below sees the stock image and the new link
-           does not meet an existing one. */
+           does not meet an existing one. Our image is checked first, so a missing or bad
+           copy leaves that link alone. */
         n = readlink(ORIG, cur, sizeof cur - 1);
         if (n > 0) {
             cur[n] = 0;
+            if (stat(argv[2], &a) || a.st_size != IMG_SIZE) { printf("DSP_IMAGE_MISSING_OR_SIZE\n"); return 1; }
             rc = pathmgr_unlink(ORIG);
             printf("DSP_UNLINK_OTHER %s rc=%d errno=%d\n", cur, rc, rc ? errno : 0);
             if (rc) return 4;

@@ -14,7 +14,11 @@ Not yet car-tested.
   video route (`/dev/shmem/cpl.route`) or a cicaalive that is not AA's reads the
   video ring; the status shows "CarPlay active - disconnect it first".
 - `dspload on` removes a link to another DSP image (CarPlay's) before linking
-  the AA image.
+  the AA image, after checking that the AA image is there and the right size.
+- Every AA display start (first one, Connect while AA runs, focus back, key
+  resume) checks CarPlay and the DSP link again, on the session's thread.
+- The skip-key hooks are not set on an unsupported HmiMain (voice button only);
+  "cicaalive not ours runs" is logged once per pid.
 
 ## 1.1.2 (2026-11-26)
 
