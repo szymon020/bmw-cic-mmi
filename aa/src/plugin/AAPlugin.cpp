@@ -4,7 +4,9 @@
  * line "Screen: ...".
  *
  *  Connect  -> dlopen libcicaa.so (AA protocol over USB, TLS, channels) and start it.
- *           -> patched DM642 DSP image is linked in RAM (dspload on) once per boot.
+ *           -> patched DM642 DSP image is linked in RAM (dspload on) if it is not linked
+ *              already (CarPlay links its own image over the same file).
+ *           -> refused while CarPlay (cpl/) is active: "CarPlay active - disconnect it first".
  *           -> when the first phone video arrives: native HMI video route
  *              (audio C4, video source 8 -> sink 1, StartVideo, geometry, layer 26,
  *              menu layer alpha 0) and the cicaalive process feeds the DSP.
@@ -92,11 +94,13 @@ void* dlopen(const char*, int);
 void* dlsym(void*, const char*);
 int spawnl(int, const char*, const char*, ...);
 int waitpid(int, int*, int);
+int kill(int, int);
 int shm_open(const char*, int, ...);
 void* mmap(void*, unsigned int, int, int, int, long);
 int* __get_errno_ptr(void);
 }
 #define errno (*__get_errno_ptr())
+#define ESRCH 3
 #define ECHILD 10
 #define EINTR 4
 #define P_NOWAIT 1
@@ -936,6 +940,7 @@ static void speech_apply() {
     }
 }
 static int autoconnect_ready();
+static int carplay_active();
 static void aux_cb(void* epoch, int, void* runnable) {
     if ((unsigned long)epoch == g_iba_epoch && !auto_is_shutdown() && pthread_self() == g_hmi_tid &&
         runnable == (void*)g_aux_run && ((IbaCurrentPU)iba_a(0x08d5c528UL))() == g_iba_pu) {
@@ -973,7 +978,7 @@ static volatile int g_aux_stop = 0;
 static int g_aux_tid = 0, g_aux_tid_ok = 0;
 static void* aux_thread(void*) {
     struct timespec t = {0, 100000000};
-    long start = mono_ms(), last_try = 0; int disp = 0;
+    long start = mono_ms(), last_try = 0; int disp = 0, cpl_said = 0;
     while (!g_aux_stop && g_app) {
         nanosleep(&t, 0);
         if (g_aux_stop) break;
@@ -983,7 +988,10 @@ static void* aux_thread(void*) {
         if (want != g_speech_have) aux_queue();
         long now = mono_ms();
         if (now - start >= 10000 && now - last_try >= 2000 && autoconnect_ready()) {
-            last_try = now; g_aux_job_connect = 1; aux_queue();
+            last_try = now;
+            /* CarPlay holds the screen: no Connect for the user (checked at most every 2 s) */
+            if (carplay_active()) { if (!cpl_said) { cpl_said = 1; alog("autoconnect waits: CarPlay active"); } }
+            else { cpl_said = 0; g_aux_job_connect = 1; aux_queue(); }
         }
     }
     if (disp && g_aa_mic_hold) g_aa_mic_hold(0);
@@ -1127,13 +1135,18 @@ static void auto_runtime_shutdown() {
 }
 
 /* ======================= AA session ======================= */
-/* Patched DSP image linked once per boot (RAM link; a CIC reboot restores stock). */
+/* Patched DSP image linked in RAM (a CIC reboot restores stock). Checked at every AA
+ * session: CarPlay (cpl/) links its own image over the same file, then ours is linked
+ * again (dspload on replaces the other link). Never while CarPlay is active: its
+ * cicaalive feeds the DSP and a DSP reboot would cut its picture.
+ * Returns 1 linked, 0 failed, -1 not linked because CarPlay is active. */
 static int dsp_patch_ensure() {
     int pid = spawnl(P_NOWAIT, AAP_DSPLOAD, AAP_DSPLOAD, "linked", AAP_DSP_IMG, (char*)0);
     int st = -1;
     if (pid > 0) { for (int i = 0; i < 40 && waitpid(pid, &st, WNOHANG) != pid; ++i) { struct timespec t = {0, 50000000}; nanosleep(&t, 0); } }
     if (pid > 0 && st == 0) { alog("DSP patch already linked"); return 1; }
     if (!file_exists(AAP_DSP_IMG)) { alog("DSP image missing (reinstall)"); return 0; }
+    if (carplay_active()) { alog("DSP patch not linked: CarPlay active"); return -1; }
     pid = spawnl(P_NOWAIT, AAP_DSPLOAD, AAP_DSPLOAD, "on", AAP_DSP_IMG, (char*)0);
     if (pid <= 0) { alog("DSP patch: spawn failed"); return 0; }
     st = -1;
@@ -1145,12 +1158,10 @@ static int dsp_patch_ensure() {
     return st == 0;
 }
 static volatile unsigned* g_ring = 0;
-/* 1 when libcicaa has published SPS/PPS (cfg_len > 0) for the running session.
- * 1.0 also waited for a NEW frame after the display stop. Android Auto sends no frame
- * while the screen does not change, so after OPTION/MENU -> Connect the picture often
- * did not come back until the map moved. cicaalive asks for an IDR when it attaches
- * (want_idr), and libcicaa now answers that request at once (input_drain). */
-static int live_video_ready() {
+/* The /cicaa_live ring header (mapped once, read only), or 0 while it does not exist or
+ * has no valid magic yet.
+ * ring_hdr: magic[0] size[1] wpos[2] rpos[3] reader_pid[4] want_idr[5] cfg_gen[6] cfg_len[7] frames_in[8] */
+static volatile unsigned* live_ring() {
     if (!g_ring) {
         int fd = shm_open("/cicaa_live", 0 /* O_RDONLY */);
         if (fd < 0) return 0;
@@ -1159,10 +1170,38 @@ static int live_video_ready() {
         if (m == (void*)-1) return 0;
         g_ring = (volatile unsigned*)m;
     }
-    /* ring_hdr: magic[0] size[1] wpos[2] rpos[3] reader_pid[4] want_idr[5] cfg_gen[6] cfg_len[7] frames_in[8] */
-    if (g_ring[0] != 0x4c495631u) return 0;
-    return g_ring[7] > 0;
+    return g_ring[0] == 0x4c495631u ? g_ring : 0;
 }
+/* 1 when libcicaa has published SPS/PPS (cfg_len > 0) for the running session.
+ * 1.0 also waited for a NEW frame after the display stop. Android Auto sends no frame
+ * while the screen does not change, so after OPTION/MENU -> Connect the picture often
+ * did not come back until the map moved. cicaalive asks for an IDR when it attaches
+ * (want_idr), and libcicaa now answers that request at once (input_drain). */
+static int live_video_ready() {
+    volatile unsigned* r = live_ring();
+    return r && r[7] > 0;
+}
+/* pid of a cicaalive that is not ours attached to the ring (reader_pid: set by cicaalive
+ * while attached, 0 when it leaves), else 0. CarPlay's cicaalive reads the same ring.
+ * A pid left by a killed reader is not alive (kill(pid, 0) -> ESRCH).
+ * Same idea as CPPlugin's foreign_live() in cpl/src/plugin/cpl_hmi.cpp (GPL-3.0); this
+ * is AAPlugin's own code on top of live_ring(), nothing of it is copied. */
+static int live_foreign() {
+    volatile unsigned* r = live_ring();
+    int pid = r ? (int)r[4] : 0;
+    if (pid <= 0 || pid == g_dsp_pid) return 0;
+    return (kill(pid, 0) == 0 || errno != ESRCH) ? pid : 0;
+}
+/* CarPlay (CPPlugin) holds the CIC's video route or its cicaalive feeds the DSP: AA must
+ * not start (no Connect, no DSP relink, no display start) until it is disconnected. */
+static int carplay_active() {
+    if (file_exists(AAP_CPL_ROUTE)) return 1;
+    int other = live_foreign();
+    if (other) { alog_val("cicaalive not ours runs, pid", other); return 1; }
+    return 0;
+}
+static const char kMsgCarPlay[] = "CarPlay active - disconnect it first";
+static volatile int g_dsp_link = 0;   /* dsp_patch_ensure() of this session: 1, 0 or -1 (CarPlay) */
 static void status_show(bmw::PluginApp* app, const char* aa) {
     char line[400], v[160];
     pthread_mutex_lock(g_auto_mtx); copy_str(v, g_auto_text, sizeof v); pthread_mutex_unlock(g_auto_mtx);
@@ -1172,20 +1211,27 @@ static void status_show(bmw::PluginApp* app, const char* aa) {
     line[n] = 0;
     ui(app, MODEL_STATUS, line);
 }
+static void keys_restore();
 static void* aa_poll_thread(void*) {
     bmw::PluginApp* app = g_app;
     char st[96];
-    int live_req = 0;
+    int live_req = 0, cpl_note = 0;
     g_live_user = 1; keymap_load();
     alog("=== AA session ===");
-    if (!dsp_patch_ensure()) { ui(app, MODEL_STATUS, "Could not load the patched DSP (reinstall)"); }
+    g_dsp_link = dsp_patch_ensure();
+    if (g_dsp_link < 0) { cpl_note = 1; g_live_user = 0; }
+    else if (!g_dsp_link) { ui(app, MODEL_STATUS, "Could not load the patched DSP (reinstall)"); }
     while (app) {
         sleep(1);
-        status_show(app, snap(g_aa_status(), st, sizeof st));
+        if (cpl_note && g_live_user) cpl_note = 0;      /* Connect pressed again: tried again below */
+        if (cpl_note) ui(app, MODEL_STATUS, kMsgCarPlay);
+        else status_show(app, snap(g_aa_status(), st, sizeof st));
         int proj = g_aa_proj ? g_aa_proj() : 1;
         int want = g_live_user && proj;
         if (want && !live_req && live_video_ready()) {
-            live_req = 1; alog("AA video -> start display"); auto_request(1);
+            if (g_dsp_link < 0) g_dsp_link = dsp_patch_ensure();   /* CarPlay was active at the start */
+            if (g_dsp_link < 0) { cpl_note = 1; g_live_user = 0; alog("CarPlay active -> no AA display"); }
+            else { live_req = 1; alog("AA video -> start display"); auto_request(1); }
         } else if (!want && live_req) {
             live_req = 0; alog(proj ? "user left AA -> stop display" : "AA exit -> stop display");
             auto_request(4);
@@ -1193,8 +1239,10 @@ static void* aa_poll_thread(void*) {
         if (!g_aa_busy()) break;
     }
     if (live_req) { alog("AA ended -> stop display"); auto_request(4); }
+    keys_restore();               /* skip keys + voice button back to the CIC (or to CarPlay's next session) */
     char rs[160]; snap(g_aa_result(), rs, sizeof rs);
-    status_show(app, rs[0] ? rs : snap(g_aa_status(), st, sizeof st));
+    if (cpl_note) ui(app, MODEL_STATUS, kMsgCarPlay);
+    else status_show(app, rs[0] ? rs : snap(g_aa_status(), st, sizeof st));
     g_aa_polling = 0;
     return 0;
 }
@@ -1206,18 +1254,24 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
     language_activate(app);
     status_line(app);
     location_activate(app);
-    keys_install();
     if (g_aa_polling) {             /* AA running in background -> bring it back */
         g_live_user = 1;
         if (g_aa_proj && !g_aa_proj() && g_aa_project) g_aa_project();
         /* Start the display right here as well: if the poll thread's earlier request was
            dropped (worker still closing after a quick OPTION -> Connect), pressing Connect
-           again now always brings AA back. auto_request() ignores it while busy. */
-        if (!g_live_disp && live_video_ready()) auto_request(1);
+           again now always brings AA back. auto_request() ignores it while busy.
+           Not while the DSP link was refused for CarPlay: the poll thread tries it again. */
+        if (!g_live_disp && g_dsp_link >= 0 && live_video_ready()) auto_request(1);
         return true;
     }
     if (auto_busy_control() || g_iba.owns_resources() || g_iba_layer || g_iba_source_changed) {
         ui(app, MODEL_STATUS, "Closing previous video, wait a few seconds");
+        return true;
+    }
+    /* CarPlay (cpl/) holds the video route or the DSP: AA would take them away from it. */
+    if (carplay_active()) {
+        alog("Connect refused: CarPlay active");
+        ui(app, MODEL_STATUS, kMsgCarPlay);
         return true;
     }
     if (!g_aa_start) {
@@ -1238,8 +1292,10 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
     if (g_logs) mkdir(AAP_LOGDIR, 0755);
     int rc = g_aa_start();
     if (rc != 0) { ui(app, MODEL_STATUS, rc == 1 ? "Already running" : "Error starting AA"); return true; }
+    keys_install();                 /* this session only: keys_restore() when it ends */
+    g_dsp_link = 0;
     g_aa_polling = 1;
-    if (spawn(&aa_poll_thread) != 0) { g_aa_polling = 0; ui(app, MODEL_STATUS, "Error creating thread"); return true; }
+    if (spawn(&aa_poll_thread) != 0) { g_aa_polling = 0; keys_restore(); ui(app, MODEL_STATUS, "Error creating thread"); return true; }
     ui(app, MODEL_STATUS, "Connect the phone via USB...");
     return true;
 }
@@ -1432,10 +1488,13 @@ static void language_activate(bmw::PluginApp* app) {
  * Only in AA Audio mode and while a session runs, the state goes to the phone as media
  * key 87 NEXT / 88 PREVIOUS (down, then up on release); duplicates are dropped. In BT
  * Audio mode nothing is sent: the CIC's Bluetooth source gets the keys as always.
- * Safety: installed at the first Connect (not at create, so a mistake cannot cause a
+ * Safety: installed when an AA session starts (not at create, so a mistake cannot cause a
  * boot loop), only if the vtable entry and the first 12 bytes of the getter match the
  * running HmiMain (addresses written for 9283417A, translated by iba_a() for the other
- * known builds); restored in aap_destroy. */
+ * known builds); restored when the session ends and in aap_destroy.
+ * CarPlay (cpl/) hooks the same entries for its sessions. Both plugins hook an entry only
+ * while it holds the CIC's own handler and give it back only while it still holds their
+ * own hook, so whichever session runs gets the keys (no CIC reboot between AA and CarPlay). */
 typedef int (*MsgHandler)(void*, void*);
 typedef void (*KeyGetter)(void*, int*);
 static const unsigned long kKeyGetterSig[3] = {0x2f962f86UL, 0x2fe62fc6UL, 0xc70e4f22UL};
@@ -1449,7 +1508,15 @@ static KeyHook g_kh[2] = {
     {"_ZTVN22CPxyControlElementsMFL14CSearchSwitch1E", 0x08ba0bb0UL, 0x08ba0b60UL, &key_hook_mfl, 0, "KEY mfl"},
     {"_ZTVN17CPxyCECenterStack15CPushButtonSkipE", 0x08b935dcUL, 0x08b9358cUL, &key_hook_panel, 0, "KEY panel"},
 };
-static int g_keys_tried = 0, g_key_held = 0;
+static int g_keys_xlat = 0, g_key_held = 0;
+/* keys_install() runs on the HMI thread (Connect), keys_restore() on the session's poll
+ * thread and in aap_destroy: one mutex around both (the hooks themselves take no lock). */
+static unsigned long g_keys_mtx[16];
+static int g_keys_mtx_ok = 0;
+struct KeysGuard {
+    KeysGuard() { if (g_keys_mtx_ok) pthread_mutex_lock(g_keys_mtx); }
+    ~KeysGuard() { if (g_keys_mtx_ok) pthread_mutex_unlock(g_keys_mtx); }
+};
 static void key_forward(int v) {
     if (!g_iba_keep_audio || !g_aa_input || !g_aa_busy || !g_aa_busy()) return;
     int code = v == 1 ? 87 : v == 2 ? 88 : 0;             /* KEYCODE_MEDIA_NEXT / _PREVIOUS */
@@ -1506,6 +1573,7 @@ static int ptt_hook(void* self, void* msg) {
     return 1;
 }
 static void ptt_install(void* self) {
+    if (g_ptt_slot) return;                                /* still ours */
     unsigned long* vt = self ? (unsigned long*)dlsym(self, "_ZTVN22CPxyControlElementsMFL11CPTTButton1E") : 0;
     unsigned long* slot = vt ? vt + 8 : 0;
     unsigned long fn = slot ? *slot : 0;
@@ -1520,16 +1588,26 @@ static void ptt_install(void* self) {
     if (ok) { g_ptt_orig = fn; g_ptt_valid = valid; g_ptt_dec = dec; g_ptt_slot = slot; *slot = (unsigned long)&ptt_hook; }
     alog_val("keys voice button hook", ok);
 }
+static void ptt_restore() {
+    if (!g_ptt_slot) return;
+    if (*g_ptt_slot == (unsigned long)&ptt_hook) *g_ptt_slot = g_ptt_orig;   /* only if still ours */
+    g_ptt_slot = 0;
+}
+/* At every AA session start: entries already hooked by us are skipped, the others are
+ * tried again (CarPlay may have given them back since the last try). */
 static void keys_install() {
-    if (g_keys_tried) return;
-    g_keys_tried = 1;
+    KeysGuard lock;
     iba_profile_select();                                  /* iba_a() needs the build profile */
+    if (!g_keys_xlat) {                                    /* this HmiMain build, once */
+        for (int k = 0; k < 2; ++k) { g_kh[k].orig = iba_a(g_kh[k].orig); g_kh[k].getter = iba_a(g_kh[k].getter); }
+        g_keys_xlat = 1;
+    }
     void* self = dlopen(0, 2);
     for (int k = 0; k < 2; ++k) {
         KeyHook& h = g_kh[k];
+        if (h.slot) continue;                              /* still ours */
         unsigned long* vt = self ? (unsigned long*)dlsym(self, h.vtable) : 0;
         unsigned long* slot = vt ? vt + 8 : 0;             /* vtable symbol + 32 bytes */
-        h.orig = iba_a(h.orig); h.getter = iba_a(h.getter);  /* this HmiMain build */
         const unsigned long* g = (const unsigned long*)h.getter;
         int ok = slot && *slot == h.orig && g[0] == kKeyGetterSig[0] && g[1] == kKeyGetterSig[1] && g[2] == kKeyGetterSig[2];
         if (ok) { h.slot = slot; *slot = (unsigned long)h.hook; }   /* one aligned store */
@@ -1537,9 +1615,20 @@ static void keys_install() {
     }
     ptt_install(self);
 }
+/* End of an AA session (poll thread) and aap_destroy (HMI thread); a second call does
+ * nothing. An entry is given back only while it still holds our hook. A hook call that
+ * is running at that moment still uses g_kh[].orig / g_ptt_orig, which stay valid. */
 static void keys_restore() {
-    for (int k = 0; k < 2; ++k) if (g_kh[k].slot) { *g_kh[k].slot = g_kh[k].orig; g_kh[k].slot = 0; }
-    if (g_ptt_slot) { *g_ptt_slot = g_ptt_orig; g_ptt_slot = 0; }
+    KeysGuard lock;
+    for (int k = 0; k < 2; ++k) {
+        KeyHook& h = g_kh[k];
+        if (!h.slot) continue;
+        if (*h.slot == (unsigned long)h.hook) *h.slot = h.orig;   /* one aligned store */
+        h.slot = 0;
+    }
+    if (g_key_held && g_aa_input && g_aa_busy && g_aa_busy()) g_aa_input(CICAA_IN_KEY, g_key_held, 0);
+    g_key_held = 0;
+    ptt_restore();
 }
 
 extern "C" void* aap_create(bmw::IDispatcher& dispatcher, const char* name,
@@ -1563,6 +1652,7 @@ extern "C" void* aap_create(bmw::IDispatcher& dispatcher, const char* name,
     u16_init();
     g_hmi_tid = pthread_self();
     g_ui_ready = (pthread_mutex_init(g_ui_mtx, 0) == 0);
+    if (!g_keys_mtx_ok) g_keys_mtx_ok = pthread_mutex_init(g_keys_mtx, 0) == 0;
     g_app = app;
     auto_runtime_init();
     iba_capture_pu();     /* HMI ProcUnit of the loading thread, for native calls */

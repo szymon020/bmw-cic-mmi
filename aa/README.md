@@ -60,6 +60,21 @@ stay in English. Language detection needs the MMI proxy addresses of the HmiMain
 build: known for E9x (9283417A); on other profiles the texts stay in English until
 those addresses are added.
 
+### Together with CarPlay (`cpl/`)
+
+Android Auto and CarPlay can be used one after the other without a CIC reboot:
+
+* While CarPlay is active (it holds the video route, `/dev/shmem/cpl.route`, or its
+  `cicaalive` feeds the DSP), **Connect** is refused with *CarPlay active - disconnect
+  it first*, autoconnect waits, and the AA DSP image is not linked. Disconnect
+  CarPlay, then press Connect.
+* At each AA session start the AA DSP image is linked again if CarPlay linked its own
+  image since (`dspload on` replaces the other link).
+* The steering-wheel / panel skip keys and the voice button are hooked when an AA
+  session starts and given back when it ends, so the next CarPlay session gets them.
+  An entry is only hooked while it holds the CIC's own handler and only given back
+  while it still holds AA's hook.
+
 ## Installation
 
 1. Build it (see below) or download a release; you get a `usb/` folder.

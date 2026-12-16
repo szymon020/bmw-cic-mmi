@@ -3,6 +3,7 @@
  *   dspload patch <out>        read the car's own DSP image, check it is the known
  *                              version, write a copy with the 800-px patch to <out>
  *   dspload on <patched>       pathmgr_symlink(patched -> original) + DSP reboot
+ *                              (a link to another image is removed first)
  *   dspload off                remove the link + DSP reboot (stock image)
  *   dspload linked <patched>   exit 0 if the link is active
  *   dspload verify <a> <b>     exit 0 if files are identical
@@ -160,7 +161,19 @@ int main(int argc, char **argv)
     if (!strcmp(mode, "linked") && argc > 2) return linked(argv[2]);
     if (!strcmp(mode, "on") && argc > 2) {
         struct stat a, b;
+        char cur[256];
+        int n;
         if (!linked(argv[2])) { printf("DSP_ALREADY_LINKED\n"); return 0; }
+        /* ORIG linked to another image (CarPlay's dspload links its own): remove that
+           link first, so the size check below sees the stock image and the new link
+           does not meet an existing one. */
+        n = readlink(ORIG, cur, sizeof cur - 1);
+        if (n > 0) {
+            cur[n] = 0;
+            rc = pathmgr_unlink(ORIG);
+            printf("DSP_UNLINK_OTHER %s rc=%d errno=%d\n", cur, rc, rc ? errno : 0);
+            if (rc) return 4;
+        }
         if (stat(argv[2], &a) || stat(ORIG, &b) || a.st_size != b.st_size) { printf("DSP_IMAGE_MISSING_OR_SIZE\n"); return 1; }
         rc = pathmgr_symlink(argv[2], ORIG);
         printf("DSP_LINK rc=%d errno=%d\n", rc, rc ? errno : 0);

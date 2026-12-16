@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+Not yet car-tested.
+
+### CarPlay coexistence (switching AA <-> CarPlay without a CIC reboot)
+
+- Skip keys and voice button: hooked at every AA session start (entries still
+  held by AA are skipped) and given back at the session end, only while they
+  still hold AA's hook. Before, they were hooked once per boot at the first
+  Connect and kept until the plugin was unloaded.
+- Connect, autoconnect and the DSP relink are refused while CarPlay holds the
+  video route (`/dev/shmem/cpl.route`) or a cicaalive that is not AA's reads the
+  video ring; the status shows "CarPlay active - disconnect it first".
+- `dspload on` removes a link to another DSP image (CarPlay's) before linking
+  the AA image.
+
 ## 1.1.2 (2026-11-26)
 
 Based on PR #23 (@dertechnikfrea) with review fixes. Not yet car-tested as a

@@ -37,6 +37,7 @@ static int aap_lang_from_cic(int e) {
 struct AapText { const char* t[AAP_LANGS]; };
 static const AapText kAapTexts[] = {
  {{"Connect the phone via USB...", "Conecta el móvil por USB...", "Telefon per USB verbinden...", "Branchez le téléphone en USB...", "Collega il telefono via USB...", "Sluit de telefoon aan via USB...", "Ligue o telemóvel por USB..."}},
+ {{"CarPlay active - disconnect it first", "CarPlay activo - desconéctalo primero", "CarPlay aktiv - zuerst trennen", "CarPlay actif - déconnectez-le d'abord", "CarPlay attivo - scollegalo prima", "CarPlay actief - eerst verbreken", "CarPlay ativo - desligue-o primeiro"}},
  {{"Closing previous video, wait a few seconds", "Cerrando vídeo anterior, espera unos segundos", "Vorheriges Video wird beendet, bitte warten", "Fermeture de la vidéo précédente, patientez", "Chiusura video precedente, attendi qualche secondo", "Vorige video wordt gesloten, even geduld", "A fechar o vídeo anterior, aguarde"}},
  {{"libcicaa.so missing (install)", "Falta libcicaa.so (instalar)", "libcicaa.so fehlt (installieren)", "libcicaa.so manquant (installer)", "Manca libcicaa.so (installare)", "libcicaa.so ontbreekt (installeren)", "Falta libcicaa.so (instalar)"}},
  {{"Could not load libcicaa.so", "No se pudo cargar libcicaa.so", "libcicaa.so konnte nicht geladen werden", "Impossible de charger libcicaa.so", "Impossibile caricare libcicaa.so", "Kan libcicaa.so niet laden", "Não foi possível carregar libcicaa.so"}},
