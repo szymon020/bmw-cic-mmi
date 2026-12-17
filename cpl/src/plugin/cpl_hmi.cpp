@@ -9,6 +9,7 @@
  * No bmw:: C++ types, no new/delete, no exceptions/RTTI: libcicplay.so keeps its
  * pure C runtime dependencies (libusbdi, libm, libc only). */
 #include "cpl_messages.h"
+#include "cpl_i18n.h"
 #ifndef CPL_HMI_HOST_TEST
 #include "cpl_paths.h"
 #include "cpl_hmi_api.h"
@@ -207,7 +208,73 @@ static void clog_val(const char* tag, int value) {
 static cpl_hmi_host g_host;
 static void* g_app = 0;
 static int g_hmi_tid = -1;
-static inline void ui(void* a, unsigned m, const char* v) { if (a && g_host.ui) g_host.ui(a, m, v ? v : ""); }
+
+/* ---------------- page language (cpl_i18n.h) ---------------- */
+/* CPPlugin.so tells us the CIC's mmi.language number (cicplay_hmi_lang). Everything inside keeps working with the
+ * English texts; tr_append() swaps them for the page only. The status line is made of parts joined by " | ", each
+ * looked up on its own. */
+static volatile int g_lang = CPL_LANG_EN;
+static unsigned long g_ui_mtx[16];
+static volatile int g_ui_mtx_ready = 0;
+/* The newest status line in English, whoever sent it (this library or CPPlugin.so through cicplay_hmi_status), so a
+ * language change re-sends the line that is on the page and never an older one. Under g_ui_mtx. */
+static char g_ui_status[480];
+static unsigned int put_cap(char* buf, unsigned int pos, unsigned int cap, const char* s) {
+    while (*s && pos + 1 < cap) buf[pos++] = *s++;
+    return pos;
+}
+static const cpl_tr* tr_lookup(const char* en) { return cpl_tr_row(kCplTr, sizeof kCplTr / sizeof kCplTr[0], en); }
+/* en in the page language, appended to buf. */
+static unsigned int tr_append(char* buf, unsigned int pos, unsigned int cap, const char* en) {
+    int lang = g_lang;
+    const cpl_tr* r = lang != CPL_LANG_EN ? tr_lookup(en) : 0;
+    return r ? cpl_tr_put(buf, pos, cap, r, lang) : put_cap(buf, pos, cap, en);
+}
+/* One status part. No row of its own: a row "prefix%s" whose prefix starts the part is used, with the rest of the
+ * part (itself looked up) put where the %s is. */
+static unsigned int tr_status_part(char* buf, unsigned int pos, unsigned int cap, const char* part) {
+    if (tr_lookup(part)) return tr_append(buf, pos, cap, part);
+    for (const cpl_tr* r = kCplTr; r < kCplTr + sizeof kCplTr / sizeof kCplTr[0]; ++r) {
+        unsigned k = 0;
+        while (r->en[k] && r->en[k] != '%' && r->en[k] == part[k]) ++k;
+        if (r->en[k] != '%' || r->en[k + 1] != 's' || r->en[k + 2]) continue;
+        char tmpl[192];
+        unsigned m = cpl_tr_put(tmpl, 0, sizeof tmpl, r, g_lang), i = 0;
+        tmpl[m] = 0;
+        for (; tmpl[i] && !(tmpl[i] == '%' && tmpl[i + 1] == 's'); ++i)
+            if (pos + 1 < cap) buf[pos++] = tmpl[i];
+        pos = tr_append(buf, pos, cap, part + k);
+        return tmpl[i] ? put_cap(buf, pos, cap, tmpl + i + 2) : pos;
+    }
+    return put_cap(buf, pos, cap, part);
+}
+static void status_remember(const char* v) {
+    if (g_ui_mtx_ready) { pthread_mutex_lock(g_ui_mtx); copy_str(g_ui_status, v, sizeof g_ui_status); pthread_mutex_unlock(g_ui_mtx); }
+}
+/* remember 0: a re-send of the remembered line, which must not replace a newer one sent meanwhile. */
+static void ui_send(void* a, unsigned m, const char* v, int remember) {
+    if (!a || !g_host.ui) return;
+    if (!v) v = "";
+    if (m == MODEL_STATUS && remember) status_remember(v);
+    if (m != MODEL_STATUS || g_lang == CPL_LANG_EN) { g_host.ui(a, m, v); return; }
+    char line[sizeof g_ui_status], part[200], out[640];
+    copy_str(line, v, sizeof line);
+    unsigned n = 0;
+    for (const char* p = line; ; ) {
+        const char* sep = p;
+        while (*sep && !(sep[0] == ' ' && sep[1] == '|' && sep[2] == ' ')) ++sep;
+        unsigned len = (unsigned)(sep - p) < sizeof part ? (unsigned)(sep - p) : sizeof part - 1;
+        for (unsigned i = 0; i < len; ++i) part[i] = p[i];
+        part[len] = 0;
+        n = tr_status_part(out, n, sizeof out, part);
+        if (!*sep) break;
+        n = put_cap(out, n, sizeof out, " | ");
+        p = sep + 3;
+    }
+    out[n] = 0;
+    g_host.ui(a, m, out);
+}
+static void ui(void* a, unsigned m, const char* v) { ui_send(a, m, v, 1); }
 static inline void host_trigger(void* a, unsigned e) { if (a && g_host.trigger_event) g_host.trigger_event(a, e); }
 static inline void location_activate(void* a) { if (a && g_host.location_activate) g_host.location_activate(a); }
 static int spawn(void* (*fn)(void*)) {
@@ -2468,12 +2535,13 @@ static int do_connect(void* app, int automatic) {
  * (drive.txt, set from the stick, is intentionally omitted). Refreshed when the page opens, on Connect and after every button press. */
 static void status_line(void* app) {
     /* AO_*: starting, on, off, crash during an auto start, HmiMain not supported, no USB watch, paused (starts failed) */
-    static const char* const kAuto[7] = {CPL_MSG_AUTO_WAIT, CPL_MSG_SET_ON, CPL_MSG_SET_OFF, CPL_MSG_AUTO_CRASH,
-                                         CPL_MSG_AUTO_NO_HMI, CPL_MSG_AUTO_NO_USB, CPL_MSG_AUTO_PAUSE};
+    static const unsigned char kAuto[7] = {CPL_W_WAIT, CPL_W_ON, CPL_W_OFF, CPL_W_CRASH, CPL_W_NO_HMI, CPL_W_NO_USB, CPL_W_PAUSE};
     int s = g_ao_state;
-    char b[CPL_SETTINGS_LINE_MAX]; unsigned n = put_str(b, 0, CPL_MSG_SET_AUTO);
-    n = put_str(b, n, kAuto[s >= 0 && s < 7 ? s : 0]);
-    n = put_str(b, n, CPL_MSG_SET_LOG); n = put_str(b, n, g_logs ? CPL_MSG_SET_ON : CPL_MSG_SET_OFF);
+    /* in another language the words are longer than CPL_SETTINGS_LINE_MAX allows for: the buffer has room to spare */
+    int l = g_lang;
+    char b[CPL_SETTINGS_LINE_MAX + 64]; unsigned n = cpl_word_put(b, 0, sizeof b, CPL_W_SET_AUTO, l);
+    n = cpl_word_put(b, n, sizeof b, kAuto[s >= 0 && s < 7 ? s : 0], l);
+    n = cpl_word_put(b, n, sizeof b, CPL_W_SET_LOG, l); n = cpl_word_put(b, n, sizeof b, g_logs ? CPL_W_ON : CPL_W_OFF, l);
     b[n] = 0;
     ui(app, MODEL_SCREEN, b);
 }
@@ -4006,6 +4074,7 @@ extern "C" const cpl_hmi_ops* cicplay_hmi_bind(const cpl_hmi_host* host) {
     g_hmi_tid = host->hmi_tid;
     g_logs = host->logs_on;
     if (!g_gps_mtx_ready) g_gps_mtx_ready = (pthread_mutex_init(g_gps_mtx, 0) == 0);
+    if (!g_ui_mtx_ready) g_ui_mtx_ready = (pthread_mutex_init(g_ui_mtx, 0) == 0);
     auto_runtime_init();
 #ifndef CPL_HMI_HOST_TEST
     hmi_bind_cicplay();
@@ -4014,4 +4083,27 @@ extern "C" const cpl_hmi_ops* cicplay_hmi_bind(const cpl_hmi_host* host) {
     if (!g_iba_marshal_ok) iba_capture_pu();
 #endif
     return &kHmiOps;
+}
+
+/* Optional exports, found by CPPlugin.so with dlsym (with an older CPPlugin.so they are just not called). */
+
+/* The CIC's mmi.language number. On a change the settings line and the newest status line go out again. */
+extern "C" void cicplay_hmi_lang(int cic_lang) {
+    int lang = cpl_lang_from_cic(cic_lang);
+    if (lang == g_lang) return;
+    g_lang = lang;
+    clog_val("texts: page language (0 en, 1 de, 2 fr, 3 it, 4 es, 5 nl, 6 pt, 7 pl)", lang);
+    void* app = g_app;
+    if (!app || !g_ui_mtx_ready) return;
+    status_line(app);
+    char last[sizeof g_ui_status];
+    pthread_mutex_lock(g_ui_mtx); copy_str(last, g_ui_status, sizeof last); pthread_mutex_unlock(g_ui_mtx);
+    if (last[0]) ui_send(app, MODEL_STATUS, last, 0);
+}
+
+/* A status text of CPPlugin.so's own (English): shown translated, and remembered as the newest status line. With
+ * app 0 it is only remembered (what the page showed before this library was loaded). */
+extern "C" void cicplay_hmi_status(void* app, const char* en) {
+    if (app) ui(app, MODEL_STATUS, en);
+    else status_remember(en);
 }

@@ -48,6 +48,10 @@ private:
 }
 
 #include "cpl_messages.h"
+#ifndef CPL_HMI_HOST_TEST
+#define CPL_I18N_SHIM_ONLY   /* only the button labels and settings words here (NOR flash); libcicplay has the rest */
+#endif
+#include "cpl_i18n.h"
 #include "cpl_paths.h"
 #include "cpl_hmi_api.h"
 
@@ -106,12 +110,13 @@ enum {
     ACTION_AUTO = 389,
     MODEL_STATUS = 382,
     MODEL_SCREEN = 386,
+    MODEL_BTN_FIRST = 440,   /* 440..443: button labels, in CPL_W_BTN_* order */
     PAGE_MAIN = 20, PAGE_MAIN_FIRST = 21,
     CP_SCREEN = 410, CP_KEYS = 411,
     CP_EVENT_VISIBLE = 11, CP_PARAM_VISIBLE = 23,
     TUI_EVENT_VIDEOCHANNEL = 6,
     EVENT_OPEN_CP = 402, EVENT_MAIN = 406,
-    DATA_LOCATION = 430
+    DATA_LOCATION = 430, DATA_LANGUAGE = 431
 };
 
 #ifdef CPL_HMI_HOST_TEST
@@ -178,10 +183,63 @@ struct ShUiGuard {
     ShUiGuard() : locked(0) { if (sh_ui_ready && pthread_self() != sh_hmi_tid) { pthread_mutex_lock(sh_ui_mtx); locked = 1; } }
     ~ShUiGuard() { if (locked) pthread_mutex_unlock(sh_ui_mtx); }
 };
+/* ---------------- page texts: UTF-8 in, UTF-16 out ---------------- */
+/* Translated texts are UTF-8 (cpl_i18n.h), but updateModel(unsigned, const char*) shows each byte as one Latin-1
+ * character. So texts go out through updateModel(unsigned, const BasicString<unsigned short>&); it and the string's
+ * constructor and destructor are HmiMain exports, found with dlsym (sh_wide_init). If one is missing, texts go out
+ * as they are and the page stays English (sh_wide_ok 0). */
+typedef void (*WideCtor)(void* self, const unsigned short* text);
+typedef void (*WideDtor)(void* self);
+typedef void (*WideUpdate)(bmw::PluginApp* app, unsigned model, const void* text);
+static WideCtor sh_wide_ctor = 0;
+static WideDtor sh_wide_dtor = 0;
+static WideUpdate sh_wide_update = 0;
+static int sh_wide_ok = 0;
+static void sh_wide_init(void* self) {
+    sh_wide_ctor = (WideCtor)dlsym(self, "_ZN3bmw11BasicStringItEC1EPKt");
+    sh_wide_dtor = (WideDtor)dlsym(self, "_ZN3bmw11BasicStringItED1Ev");
+    sh_wide_update = (WideUpdate)dlsym(self, "_ZN3bmw9PluginApp11updateModelEjRKNS_11BasicStringItEE");
+    sh_wide_ok = sh_wide_ctor && sh_wide_dtor && sh_wide_update;
+}
+/* UTF-8 -> UTF-16 units (2- and 3-byte sequences; nothing of ours is outside the BMP). A byte that does not start a
+ * complete sequence is taken as the Latin-1 character it is. */
+static void sh_widen(const char* text, unsigned short* out, unsigned cap) {
+    const unsigned char* s = reinterpret_cast<const unsigned char*>(text);
+    unsigned n = 0;
+    while (*s && n + 1 < cap) {
+        unsigned c = *s++;
+        unsigned tail = (c & 0xe0u) == 0xc0u ? 1 : (c & 0xf0u) == 0xe0u ? 2 : 0;
+        unsigned v = c & (0x3fu >> tail), k = 0;
+        while (k < tail && (s[k] & 0xc0u) == 0x80u) v = (v << 6) | (s[k++] & 0x3fu);
+        if (tail && k == tail) { c = v; s += tail; }
+        out[n++] = (unsigned short)c;
+    }
+    out[n] = 0;
+}
 static void sh_ui(void* a, unsigned m, const char* v) {
     if (!a) return;
-    ShUiGuard g;
-    static_cast<bmw::PluginApp*>(a)->updateModel(m, v ? v : "");
+    bmw::PluginApp* app = static_cast<bmw::PluginApp*>(a);
+    if (!v) v = "";
+    unsigned short w[400];
+    int wide = sh_wide_ok;
+    if (wide) sh_widen(v, w, sizeof w / sizeof w[0]);
+    union { void* p; unsigned long margin[4]; } str;   /* the string object is one pointer; the rest is margin */
+    ShUiGuard g;                                        /* made, sent and freed under the same lock */
+    if (!wide) { app->updateModel(m, v); return; }
+    sh_wide_ctor(&str, w);
+    sh_wide_update(app, m, &str);
+    sh_wide_dtor(&str);
+}
+
+/* ---------------- page language (cpl_i18n.h) ---------------- */
+static volatile int sh_lang = CPL_LANG_EN;   /* column, from the CIC's mmi.language */
+static int sh_cic_lang = 0;                  /* the mmi.language number, 0 until one is read */
+static void sh_buttons(void* a) {
+    for (int i = 0; i < 4; ++i) {   /* CPL_W_BTN_CONNECT.. in model order */
+        char b[64];
+        b[cpl_word_put(b, 0, sizeof b, CPL_W_BTN_CONNECT + i, sh_lang)] = 0;
+        sh_ui(a, MODEL_BTN_FIRST + i, b);
+    }
 }
 static void sh_trigger_event(void* a, unsigned e) {
     if (a) static_cast<bmw::PluginApp*>(a)->triggerEvent(e);
@@ -203,12 +261,36 @@ typedef void (*WStringFn)(void*);
 typedef const unsigned short* (*WStringCStr)(const void*);
 static struct { ActivateDataUpdate activate; ReadWString read; WStringFn ctor, dtor; WStringCStr c_str; int ok; } g_vd;
 
+/* An update read as text (readWString), narrowed to char: 1, or 0 if it could not be read. */
+static int sh_parcel_text(const bmw::Parcel& parcel, char* text, unsigned cap) {
+    unsigned ws[4] = {0, 0, 0, 0};
+    unsigned n = 0;
+    g_vd.ctor(ws);
+    const unsigned short* w = g_vd.read(&parcel, ws) ? g_vd.c_str(ws) : 0;
+    for (; w && w[n] && n + 1 < cap; ++n) text[n] = (char)w[n];
+    text[n] = 0;
+    g_vd.dtor(ws);
+    return w != 0;
+}
+
 static void sh_location_activate(void* app) {
     if (g_vd.ok && app) g_vd.activate(static_cast<bmw::PluginApp*>(app), DATA_LOCATION, true);
 }
 
 /* ---------------- libcicplay HMI runtime binding ---------------- */
 static const cpl_hmi_ops* sh_hmi = 0;
+typedef void (*HmiLangFn)(int);
+typedef void (*HmiStatusFn)(void*, const char*);
+static HmiLangFn sh_hmi_lang = 0;       /* libcicplay's cicplay_hmi_lang (optional export) */
+static HmiStatusFn sh_hmi_status = 0;   /* libcicplay's cicplay_hmi_status (optional export) */
+static const char* sh_own_status = 0;   /* the shim's last own status text (English) while libcicplay is not loaded */
+/* A status text of the shim's own. With libcicplay loaded it goes through it: translated there (the shim has no room
+ * for those texts), and kept there as the newest status line, so a language change cannot bring back an older one. */
+static void sh_status(void* app, const char* en) {
+    if (sh_hmi_status) { sh_hmi_status(app, en); return; }
+    sh_own_status = en;
+    sh_ui(app, MODEL_STATUS, en);
+}
 static unsigned long sh_lib_mtx[16];
 static int sh_lib_ready = 0;
 static volatile int g_ao_quit = 0;
@@ -216,12 +298,13 @@ static volatile int sh_ao_lib_failed = 0;
 static volatile int sh_ao_state_pre = 0; /* 0 wait, 2 off, 3 crash, 5 noUSB */
 
 static void sh_status_line_pre(void* app) {
-    static const char* const kPre[6] = {CPL_MSG_AUTO_WAIT, CPL_MSG_SET_ON, CPL_MSG_SET_OFF, CPL_MSG_AUTO_CRASH,
-                                        CPL_MSG_AUTO_NO_HMI, CPL_MSG_AUTO_NO_USB};
+    static const unsigned char kPre[6] = {CPL_W_WAIT, CPL_W_ON, CPL_W_OFF, CPL_W_CRASH, CPL_W_NO_HMI, CPL_W_NO_USB};
     int s = sh_ao_state_pre;
-    char b[CPL_SETTINGS_LINE_MAX]; unsigned n = sh_put_str(b, 0, CPL_MSG_SET_AUTO);
-    n = sh_put_str(b, n, kPre[s >= 0 && s < 6 ? s : 0]);
-    n = sh_put_str(b, n, CPL_MSG_SET_LOG); n = sh_put_str(b, n, sh_logs ? CPL_MSG_SET_ON : CPL_MSG_SET_OFF);
+    /* in another language the words are longer than CPL_SETTINGS_LINE_MAX allows for: the buffer has room to spare */
+    int l = sh_lang;
+    char b[CPL_SETTINGS_LINE_MAX + 64]; unsigned n = cpl_word_put(b, 0, sizeof b, CPL_W_SET_AUTO, l);
+    n = cpl_word_put(b, n, sizeof b, kPre[s >= 0 && s < 6 ? s : 0], l);
+    n = cpl_word_put(b, n, sizeof b, CPL_W_SET_LOG, l); n = cpl_word_put(b, n, sizeof b, sh_logs ? CPL_W_ON : CPL_W_OFF, l);
     b[n] = 0;
     sh_ui(app, MODEL_SCREEN, b);
 }
@@ -244,20 +327,30 @@ static int load_hmi(void* app) {
         host.location_activate = &sh_location_activate;
 #ifdef CPL_HMI_HOST_TEST
         const cpl_hmi_ops* ops = cicplay_hmi_bind(&host);
-        if (ops && ops->version == CPL_HMI_API_VERSION) { sh_hmi = ops; ok = 1; }
+        if (ops && ops->version == CPL_HMI_API_VERSION) {
+            sh_hmi = ops; ok = 1; sh_hmi_lang = &cicplay_hmi_lang; sh_hmi_status = &cicplay_hmi_status;
+        }
 #else
-        if (!sh_file_exists(CPL_LIB)) { sh_clog("install: " CPL_LIB " missing"); sh_ui(app, MODEL_STATUS, CPL_MSG_LIB_MISSING); }
+        if (!sh_file_exists(CPL_LIB)) { sh_clog("install: " CPL_LIB " missing"); sh_status(app, CPL_MSG_LIB_MISSING); }
         else {
             void* h = dlopen(CPL_LIB, 2 /* RTLD_NOW */);
-            if (!h) { sh_clog("install: dlopen " CPL_LIB " failed"); sh_ui(app, MODEL_STATUS, CPL_MSG_LIB_LOAD_FAILED); }
+            if (!h) { sh_clog("install: dlopen " CPL_LIB " failed"); sh_status(app, CPL_MSG_LIB_LOAD_FAILED); }
             else {
                 HmiBindFn bind = (HmiBindFn)dlsym(h, "cicplay_hmi_bind");
                 const cpl_hmi_ops* ops = bind ? bind(&host) : 0;
-                if (ops && ops->version == CPL_HMI_API_VERSION) { sh_hmi = ops; ok = 1; }
-                else { sh_clog("install: libcicplay's cicplay_hmi_bind missing or another API version"); sh_ui(app, MODEL_STATUS, CPL_MSG_LIB_INCOMPATIBLE); }
+                if (ops && ops->version == CPL_HMI_API_VERSION) {
+                    sh_hmi = ops; ok = 1;
+                    sh_hmi_lang = (HmiLangFn)dlsym(h, "cicplay_hmi_lang");
+                    sh_hmi_status = (HmiStatusFn)dlsym(h, "cicplay_hmi_status");
+                }
+                else { sh_clog("install: libcicplay's cicplay_hmi_bind missing or another API version"); sh_status(app, CPL_MSG_LIB_INCOMPATIBLE); }
             }
         }
 #endif
+        if (ok) {
+            if (sh_hmi_status && sh_own_status) sh_hmi_status(0, sh_own_status);   /* libcicplay takes over the line */
+            if (sh_hmi_lang && sh_cic_lang) sh_hmi_lang(sh_cic_lang);
+        }
     }
     if (sh_lib_ready) pthread_mutex_unlock(sh_lib_mtx);
     return ok;
@@ -429,17 +522,54 @@ static bool onTuiVideoParcel(void*, const bmw::Parcel& p) {
     return false;
 }
 
-static bool onPageFocus(void* obj, const KeyMap&) {
-    if (sh_hmi) sh_hmi->on_page_open(obj); else sh_status_line_pre(obj);
-    return false;
+/* ---------------- mmi.language (RHMI request model 431) ---------------- */
+/* Registered and read like vehicle.location (onLocation). Asked for once, when the page first opens or on Connect;
+ * the CIC then sends it again whenever the language is changed. */
+typedef bool (*ReadU32)(const bmw::Parcel*, unsigned*);
+static ReadU32 sh_read_u32 = 0;
+static int sh_lang_model = 0;   /* 1 handler added, 2 asked for */
+/* The number in an update: readUInt32 first; if that is missing or gives nothing, the update read as text (as
+ * vehicle.location is) with the number in decimal digits. */
+static bool onLanguage(void* obj, const bmw::Parcel& parcel) {
+    static int logged_unreadable = 0;
+    unsigned cic = 0;
+    if (!sh_read_u32 || !sh_read_u32(&parcel, &cic) || !cic) {
+        char t[8];
+        cic = 0;
+        if (g_vd.ok && sh_parcel_text(parcel, t, sizeof t))
+            for (const char* d = t; *d >= '0' && *d <= '9'; ++d) cic = cic * 10 + (unsigned)(*d - '0');
+    }
+    if (!cic) {
+        if (!logged_unreadable) { logged_unreadable = 1; sh_clog("mmi.language unreadable"); }
+        return true;
+    }
+    if ((int)cic == sh_cic_lang || !sh_wide_ok) return true;
+    sh_cic_lang = (int)cic;
+    sh_lang = cpl_lang_from_cic((int)cic);
+    sh_clog_val("mmi.language", (int)cic);
+    if (!obj) return true;
+    sh_buttons(obj);
+    if (!sh_hmi) sh_status_line_pre(obj);
+    else if (sh_hmi_lang) sh_hmi_lang((int)cic);   /* libcicplay re-sends the settings line and the newest status */
+    return true;
 }
-static bool onPageParcel(void* obj, const bmw::Parcel&) {
-    if (sh_hmi) sh_hmi->on_page_open(obj); else sh_status_line_pre(obj);
-    return false;
+static void sh_language_request(void* app) {
+    if (sh_lang_model != 1 || !app) return;
+    sh_lang_model = 2;
+    g_vd.activate(static_cast<bmw::PluginApp*>(app), DATA_LANGUAGE, true);
 }
+
+static void sh_page_open(void* obj) {
+    sh_language_request(obj);
+    sh_buttons(obj);
+    if (sh_hmi) sh_hmi->on_page_open(obj); else sh_status_line_pre(obj);
+}
+static bool onPageFocus(void* obj, const KeyMap&) { sh_page_open(obj); return false; }
+static bool onPageParcel(void* obj, const bmw::Parcel&) { sh_page_open(obj); return false; }
 
 /* ---------------- RHMI buttons & location ---------------- */
 static bool onConnect(void* obj, const bmw::Parcel&) {
+    sh_language_request(obj);
     if (load_hmi(obj)) sh_hmi->on_connect(obj);
     else sh_status_line_pre(obj);
     return true;
@@ -466,13 +596,13 @@ static bool onAuto(void* obj, const bmw::Parcel&) {
 static bool onLogs(void* obj, const bmw::Parcel&) {
     if (sh_logs) {
         unlink(CPL_LOGS_ON); sh_logs = 0;
-        sh_ui(obj, MODEL_STATUS, CPL_MSG_LOGS_OFF);
+        sh_status(obj, CPL_MSG_LOGS_OFF);
     } else {
         mkdir(CPL_LOGDIR, 0755);
         if (sh_touch(CPL_LOGS_ON, 0)) {
             sh_logs = 1;
             sh_clog("=== logs ON, CPPlugin " CPL_VERSION " ===");
-            sh_ui(obj, MODEL_STATUS, CPL_MSG_LOGS_ON);
+            sh_status(obj, CPL_MSG_LOGS_ON);
         }
     }
     if (sh_hmi) sh_hmi->on_logs(obj, sh_logs);
@@ -480,14 +610,8 @@ static bool onLogs(void* obj, const bmw::Parcel&) {
     return true;
 }
 static bool onLocation(void*, const bmw::Parcel& parcel) {
-    unsigned ws[4] = {0, 0, 0, 0};
-    char text[64]; unsigned n = 0;
-    g_vd.ctor(ws);
-    const unsigned short* w = g_vd.read(&parcel, ws) ? g_vd.c_str(ws) : 0;
-    for (; w && w[n] && n + 1 < sizeof text; ++n) text[n] = (char)w[n];
-    text[n] = 0;
-    g_vd.dtor(ws);
-    if (w && sh_hmi) sh_hmi->on_location(text);
+    char text[64];
+    if (sh_parcel_text(parcel, text, sizeof text) && sh_hmi) sh_hmi->on_location(text);
     return true;
 }
 
@@ -531,13 +655,20 @@ static void location_init(bmw::PluginApp* app) {
         g_vd.ctor = (WStringFn)dlsym(self, "_ZN3bmw11BasicStringItEC1Ev");
         g_vd.dtor = (WStringFn)dlsym(self, "_ZN3bmw11BasicStringItED1Ev");
         g_vd.c_str = (WStringCStr)dlsym(self, "_ZNK3bmw11BasicStringItE5c_strEv");
+        sh_read_u32 = (ReadU32)dlsym(self, "_ZNK3bmw6Parcel10readUInt32ERj");
+        sh_wide_init(self);
     }
     if (addh && g_vd.activate && g_vd.read && g_vd.ctor && g_vd.dtor && g_vd.c_str) {
         Handler h; h.object = app; h.stub = &onLocation;
         addh(app, DATA_LOCATION, h);
         g_vd.ok = 1;
     }
-    sh_clog_val("GPS data update", g_vd.ok);
+    if (addh && g_vd.activate && (sh_read_u32 || g_vd.ok)) {
+        Handler h; h.object = app; h.stub = &onLanguage;
+        addh(app, DATA_LANGUAGE, h);
+        sh_lang_model = 1;
+    }
+    sh_clog_val("GPS, mmi.language, UTF-16", g_vd.ok * 100 + sh_lang_model * 10 + sh_wide_ok);
 }
 
 /* ---------------- early-boot nosvs.on + auto-open thread ---------------- */
