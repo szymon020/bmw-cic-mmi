@@ -222,6 +222,13 @@
 #define CPL_LIVE_RING "/cicaa_live"
 #define CPL_LIVE_MAGIC                                                         \
   0x4c495631u /* ring_hdr.magic, 'LIV1' (libcicaa aa_ring.h) */
+/* Android Auto's patched DSP image (only looked at, never opened or written): when it is there, AAPlugin is
+ * installed, and a CarPlay session gives the DSP link back when it ends (dspload release), since AAPlugin's dspload
+ * links only over the stock image. */
+#define CPL_AA_DSP_IMG "/mnt/hbdebug/aap/dvd_dm642_aa.bin"
+/* HmiMain's own voice-key handler (CPTTButton1, vtable entry 8) as last seen by a CarPlay session: its address and
+ * the vtable's, so a later session can still find it when another plugin's hook holds the entry (keys_install). */
+#define CPL_PTT_STOCK CPL_DIR "/ptt_stock.bin"
 
 /* Accessory identity sent in iAP2 IdentificationInformation. */
 #define CPL_NAME "BMW CIC" /* without CPL_NAME_TXT */
