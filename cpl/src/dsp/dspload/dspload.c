@@ -4,7 +4,10 @@
  *                              version, write a copy with the 800-px patch to <out>
  *                              (and the H.264 blob, if BLOB is installed)
  *   dspload on <patched>       pathmgr_symlink(patched -> original) + DSP reboot
+ *                              (a link to another image is removed first)
  *   dspload off                remove the link + DSP reboot (stock image)
+ *   dspload release <patched>  remove the link only if it is to <patched>; no DSP reboot (the
+ *                              DSP keeps running what it loaded; its next reboot loads stock)
  *   dspload linked <patched>   exit 0 if the link is active
  *   dspload verify <a> <b>     exit 0 if files are identical
  *   dspload blob <file>        exit 0 if <file> is a valid H.264 blob file (installer)
@@ -573,6 +576,20 @@ static int image_is(const char *name)
     return k < NIMG && !strcmp(kImg[k].name, name) ? 0 : 1;
 }
 
+/* on, before another image's link is removed: 1 if path is a kImg size, or a kImg size plus a blob record. The full
+ * check (image_ok, against the stock size) runs once the link is gone. */
+static int image_known(const char *path)
+{
+    long n; int k; struct blob r;
+    unsigned char *img = read_all(path, &n, 0);
+    if (!img) return 0;
+    for (k = 0; k < NIMG && kImg[k].size != n; k++) ;
+    if (k == NIMG)
+        for (k = 0; k < NIMG && !blob_record(img, n, k, &r); k++) ;
+    free(img);
+    return k < NIMG;
+}
+
 static int linked(const char *img)
 {
     char b[256]; int n = readlink(ORIG, b, sizeof b - 1);
@@ -598,12 +615,34 @@ int main(int argc, char **argv)
     }
     if (!strcmp(mode, "on") && argc > 2) {
         struct stat a, b;
+        char cur[256];
+        int n;
         if (!linked(argv[2])) { printf("DSP_ALREADY_LINKED\n"); return 0; }
+        /* ORIG linked to another image (AA's dspload links its own): remove that link first, so the size and image
+           checks below see the stock image and the new link does not meet an existing one. Our image is checked
+           first (one of the known sizes, with or without a blob record), so a missing or bad copy leaves that link. */
+        n = readlink(ORIG, cur, sizeof cur - 1);
+        if (n > 0) {
+            cur[n] = 0;
+            if (stat(argv[2], &a) || !image_known(argv[2])) { printf("DSP_IMAGE_MISSING_OR_SIZE\n"); return 1; }
+            rc = pathmgr_unlink(ORIG);
+            printf("DSP_UNLINK_OTHER %s rc=%d errno=%d\n", cur, rc, rc ? errno : 0);
+            if (rc) return 4;
+        }
         if (stat(argv[2], &a) || stat(ORIG, &b) || (a.st_size != b.st_size && image_ok(argv[2], b.st_size))) { printf("DSP_IMAGE_MISSING_OR_SIZE\n"); return 1; }
         rc = pathmgr_symlink(argv[2], ORIG);
         printf("DSP_LINK rc=%d errno=%d\n", rc, rc ? errno : 0);
         if (rc) return 4;
         return dsp_reboot();
+    }
+    /* release: CPPlugin runs it when a CarPlay session ends and Android Auto is installed too. AAPlugin's own
+       dspload "on" links only over the stock image (same size, no link in the way), so ours must be gone before
+       its next session. Only our own link is removed; a link to another image stays. */
+    if (!strcmp(mode, "release") && argc > 2) {
+        if (linked(argv[2])) { printf("DSP_NOT_OURS\n"); return 0; }
+        rc = pathmgr_unlink(ORIG);
+        printf("DSP_RELEASE rc=%d errno=%d\n", rc, rc ? errno : 0);
+        return rc ? 4 : 0;
     }
     if (!strcmp(mode, "off")) {
         rc = pathmgr_unlink(ORIG);
@@ -614,6 +653,6 @@ int main(int argc, char **argv)
         printf("SYSREBOOT in 3 s\n"); sync(); sleep(3); sync();
         return sysmgr_reboot();
     }
-    printf("usage: dspload patch|on|off|linked|verify|blob|image|sysreboot ...\n");
+    printf("usage: dspload patch|on|off|release|linked|verify|blob|image|sysreboot ...\n");
     return 1;
 }
