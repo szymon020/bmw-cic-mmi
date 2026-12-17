@@ -2656,7 +2656,11 @@ static void hmi_on_location(const char* text) {
  * what CarPlay takes is decoded with HmiMain's own functions (key_quiet_*). At the end
  * of the session the entry gets back what was in it (AAPlugin's hook, or HmiMain's
  * handler, which AAPlugin then finds at its first Connect). AAPlugin does not get the
- * keys in a boot where its first Connect falls inside a CarPlay session. */
+ * keys in a boot where its first Connect falls inside a CarPlay session.
+ * AAPlugin's own restore (keys_restore, called from aap_destroy) writes HmiMain's handler back unconditionally,
+ * without checking that the entry still holds its hook. So if ours is in front of AAPlugin's when AAPlugin is
+ * unloaded, our hook is overwritten with HmiMain's handler, never with a pointer into an unloaded plugin; our
+ * restore then finds the entry no longer ours and leaves it. This design relies on that. */
 typedef int (*MsgHandler)(void*, void*);
 typedef void (*KeyGetter)(void*, int*);
 static const unsigned long kKeyGetterSig[3] = {0x2f962f86UL, 0x2fe62fc6UL, 0xc70e4f22UL};
@@ -3171,15 +3175,23 @@ static void mfl_btn_install(MflBtnState* st, int btn_id, const char* vtable_sym,
         return;
     }
     PttFns f = {0, 0, 0};
-    unsigned long stock = h, next = 0;
+    unsigned long stock = h, next = 0, c = 0;
+    int other_hook = 0;                                    /* the entry holds another plugin's hook (not HmiMain code) */
     int why = tui_code_ptr(h) ? ptt_scan((const unsigned char*)h, PTT_SCAN_BYTES, h, &f) : -1;
     if (why == PTT_SCAN_OK) {
         if (stock_path) stock_save(stock_path, vt, h);
     } else if (stock_path && vt && h && !(h & 1UL)) {
-        unsigned long c = stock_load(stock_path, vt);
+        other_hook = !tui_code_ptr(h);
+        c = stock_load(stock_path, vt);
         if (c && c != h && tui_code_ptr(c) && ptt_scan((const unsigned char*)c, PTT_SCAN_BYTES, c, &f) == PTT_SCAN_OK) {
             stock = c; next = h; why = PTT_SCAN_OK;
         }
+    }
+    if (why < 0 && other_hook && !c) {                     /* HmiMain's handler not remembered yet */
+        n = put_str(t, 0, name);
+        n = put_str(t, n, ": stock handler not known yet (another plugin hooked first) - key left to it this boot: entry ");
+        n = put_hex(t, n, h); t[n] = 0; clog(t);
+        return;
     }
     if (why < 0) {
         n = put_str(t, 0, no_vt_code); n = put_str(t, n, " "); n = put_str(t, n, name);
@@ -3879,14 +3891,16 @@ static void keys_install() {
         const unsigned long* g = (const unsigned long*)h.getter;
         unsigned long cur = slot ? *slot : 0;
         /* HmiMain's handler, ours (left in place by a hook that went in front of ours and then gave the entry back:
-           g_kh_next stays), or another plugin's hook (an aligned code address; HmiMain calls it anyway) */
+           g_kh_next stays), or another plugin's hook (an aligned code address outside HmiMain's text, i.e. in a shared
+           library; HmiMain calls it anyway). Any other value: no hook. */
         int mine = cur == (unsigned long)h.hook;
-        int other = cur && !mine && cur != h.orig && !(cur & 1UL);
+        int other = cur && !mine && cur != h.orig && !(cur & 1UL) && !tui_code_ptr(cur);   /* not HmiMain code */
         int ok = slot && (cur == h.orig || mine || other) &&
                  g[0] == kKeyGetterSig[0] && g[1] == kKeyGetterSig[1] && g[2] == kKeyGetterSig[2];
         if (ok) {
             key_quiet_find(&g_kq[k], h.orig, 3, k ? "keys panel" : "keys mfl");   /* before the hook can run */
             if (!mine) g_kh_next[k] = other ? cur : 0;
+            g_kh_in_next[k] = 0;
             h.slot = slot;
             if (!mine) *slot = (unsigned long)h.hook;   /* one aligned store */
         }
