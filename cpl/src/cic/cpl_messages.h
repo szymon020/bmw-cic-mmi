@@ -6,9 +6,18 @@
  * Only change the text between the quotes, and keep each %s (the code fills
  * it in). The display's messages are also written to plugin.log as they are.
  * Texts marked "compared" are matched by the code against the same define, so
- * editing them is safe. */
+ * editing them is safe.
+ *
+ * These English texts are also the keys of the translations in cpl_i18n.h: a
+ * text edited here is shown in English until its row there is edited too. */
 #ifndef CPL_MESSAGES_H
 #define CPL_MESSAGES_H
+
+/* ---- Page buttons (the same English as text= in CPPlugin.xml) ---- */
+#define CPL_MSG_BTN_CONNECT "Connect"
+#define CPL_MSG_BTN_DISCONNECT "Disconnect"
+#define CPL_MSG_BTN_AUTO "Auto-open"
+#define CPL_MSG_BTN_LOGS "Logging"
 
 /* ---- Connect ---- */
 #define CPL_MSG_UNSUPPORTED_VERSION "Unsupported Version" /* no profile */

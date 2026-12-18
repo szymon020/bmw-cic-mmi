@@ -308,15 +308,14 @@ static int clamp(int v, int lo, int hi)
     return v < lo ? lo : v > hi ? hi : v;
 }
 
-static struct ap_pl *area(const struct airplay_view_area *a, bool safe)
+static struct ap_pl *area(const struct airplay_view_area *a, bool draw_outside)
 {
     struct ap_pl *d = ap_pl_dict();
     ap_pl_set(d, "widthPixels", ap_pl_uint((uint64_t)a->width));
     ap_pl_set(d, "heightPixels", ap_pl_uint((uint64_t)a->height));
     ap_pl_set(d, "originXPixels", ap_pl_uint((uint64_t)a->x));
     ap_pl_set(d, "originYPixels", ap_pl_uint((uint64_t)a->y));
-    if (safe)
-        ap_pl_set(d, "drawUIOutsideSafeArea", ap_pl_bool(true));
+    ap_pl_set(d, "drawUIOutsideSafeArea", ap_pl_bool(draw_outside));
     return d;
 }
 
@@ -362,7 +361,8 @@ static struct ap_pl *display(const struct display_desc *dd)
     for (int i = 0; i < count; i++) {
         const struct airplay_view_area *a = dd->area_count > 0 ? &dd->areas[i] : &whole;
         struct ap_pl *view = area(a, false);
-        ap_pl_set(view, "safeArea", area(a, true));
+        /* false: iOS draws black behind the rounded corners of its UI; true showed its wallpaper there. */
+        ap_pl_set(view, "safeArea", area(a, false));
         ap_pl_append(areas, view);
     }
     ap_pl_set(d, "viewAreas", areas);

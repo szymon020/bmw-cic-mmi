@@ -184,6 +184,7 @@ cpl_install() {
             return 1
         }
         COK=1
+        CGONE=
         mkdir -p "$CTARGET" || COK=0
         rm -f "$CTARGET"/.CPPlugin.*.new
         for S in so xml manifest; do
@@ -193,13 +194,24 @@ cpl_install() {
                 chmod 555 "$CTARGET/.CPPlugin.$S.new"
                 mv -f "$CTARGET/.CPPlugin.$S.new" "$CTARGET/CPPlugin.$S" && "$V" verify "$CTARGET/CPPlugin.$S" "$CPAY/CPPlugin.$S" || COK=0
             else
-                # Tight /mnt/EFS_RO NOR flash: remove the old file first so we do not need 2x live space at once.
+                # Tight /mnt/EFS_RO NOR flash: remove the old file first so we do not need 2x live space at once,
+                # unless df shows that even then the new one would not fit (no df figure: try anyway).
                 rm -f "$CTARGET/.CPPlugin.$S.new"
                 if [ -f "$CTARGET/CPPlugin.$S" ]; then
-                    echo "CPL_PLUGIN_LOW_SPACE_FALLBACK CPPlugin.$S"
-                    rm -f "$CTARGET/CPPlugin.$S"
-                    flush
-                    cp "$CPAY/CPPlugin.$S" "$CTARGET/CPPlugin.$S" && chmod 555 "$CTARGET/CPPlugin.$S" && "$V" verify "$CTARGET/CPPlugin.$S" "$CPAY/CPPlugin.$S" || COK=0
+                    cpl_free_kb "$CTARGET"
+                    cpl_size_kb "$CTARGET/CPPlugin.$S"
+                    OLDKB=$SZKB
+                    cpl_size_kb "$CPAY/CPPlugin.$S"
+                    if [ -n "$FREEKB" ] && [ -n "$OLDKB" ] && [ -n "$SZKB" ] && [ $((FREEKB + OLDKB)) -lt "$SZKB" ]; then
+                        echo "CPL_PLUGIN_NO_SPACE CPPlugin.$S (needs $SZKB KB, $FREEKB KB free + $OLDKB KB of the old file; old file kept)"
+                        COK=0
+                    else
+                        echo "CPL_PLUGIN_LOW_SPACE_FALLBACK CPPlugin.$S"
+                        rm -f "$CTARGET/CPPlugin.$S"
+                        CGONE=1
+                        flush
+                        cp "$CPAY/CPPlugin.$S" "$CTARGET/CPPlugin.$S" && chmod 555 "$CTARGET/CPPlugin.$S" && "$V" verify "$CTARGET/CPPlugin.$S" "$CPAY/CPPlugin.$S" || COK=0
+                    fi
                 else
                     COK=0
                 fi
@@ -210,7 +222,11 @@ cpl_install() {
         mount -ur /mnt/EFS_RO || mount -u -r /dev/fs0p3 /mnt/EFS_RO
         flush
         if [ "$COK" != 1 ]; then
-            echo "CPL_PLUGIN_WRITE_FAILED (old files left in place)"
+            if [ -n "$CGONE" ]; then
+                echo "CPL_PLUGIN_WRITE_FAILED (plugin removed, reinstall needed)"
+            else
+                echo "CPL_PLUGIN_WRITE_FAILED (old files left in place)"
+            fi
             ls -l "$CTARGET"
             return 1
         fi
@@ -230,6 +246,27 @@ cpl_install() {
     done
     ls -l "$CTARGET" "$CDIR"
     return 0
+}
+
+# FREEKB: free KB on the file system holding $1, from df -k (the number just before the "nn%" column); empty when
+# df's output is not understood.
+cpl_free_kb() {
+    FREEKB=
+    P=
+    for W in $(df -k "$1" 2>/dev/null); do
+        case "$W" in
+        *%) case "$P" in '' | *[!0-9]*) ;; *) FREEKB=$P ;; esac ;;
+        esac
+        P=$W
+    done
+}
+
+# SZKB: size of the file $1 in KB, rounded up (from ls -l); empty when unknown.
+cpl_size_kb() {
+    SZKB=
+    set -- $(ls -l "$1" 2>/dev/null)
+    case "$5" in '' | *[!0-9]*) return 0 ;; esac
+    SZKB=$((($5 + 1023) / 1024))
 }
 
 # Logs of the CarPlay that ran since the last install, each collection in its own folder CPLOGS/<n>/, the first
