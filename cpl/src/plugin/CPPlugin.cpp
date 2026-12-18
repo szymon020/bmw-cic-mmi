@@ -125,6 +125,7 @@ enum {
  * still exercising the cpl_hmi_host / cpl_hmi_ops C ABI boundary. */
 #include "cpl_hmi.cpp"
 #endif
+#include "ptt_stock.h"
 
 /* ---------------- minimal shim helpers (NOR flash) ---------------- */
 static unsigned int sh_put_int(char* buf, unsigned int pos, int v) {
@@ -671,6 +672,28 @@ static void location_init(bmw::PluginApp* app) {
     sh_clog_val("GPS, mmi.language, UTF-16", g_vd.ok * 100 + sh_lang_model * 10 + sh_wide_ok);
 }
 
+/* ---------------- HmiMain's voice-key handler, remembered before another plugin hooks it ---------------- */
+/* AAPlugin hooks the voice key at its first Connect (autoconnect, ~10 s after its create) and keeps it; a CarPlay
+ * session (wireless: well after that) then finds AAPlugin's hook in the entry and needs HmiMain's handler from
+ * CPL_PTT_STOCK to go in front of it (cpl_hmi.cpp mfl_btn_install). The entry is read at create, where nothing has
+ * hooked it yet (only a value in HmiMain's text is kept), and the file is written from the auto-open thread (no file
+ * I/O on the HMI thread for it). Nothing is written to HmiMain; libcicplay checks the handler with ptt_scan before
+ * using it. */
+static const unsigned long* g_ptt_vt = 0;
+static unsigned long g_ptt_h = 0;
+static void ptt_stock_capture(void* self) {
+    const unsigned long* vt = self ? (const unsigned long*)dlsym(self, CPL_PTT_VTABLE_SYM) : 0;
+    unsigned long h = vt ? vt[8] : 0;                       /* vtable symbol + 32 bytes */
+    if (vt && stock_code_ptr(h)) { g_ptt_vt = vt; g_ptt_h = h; }
+}
+static int ptt_stock_write() {
+    if (!g_ptt_vt) return 1;
+    if (!stock_save(CPL_PTT_STOCK, g_ptt_vt, g_ptt_h)) return 0;
+    sh_clog_val("voice key: HmiMain's handler remembered", (int)g_ptt_h);
+    g_ptt_vt = 0;
+    return 1;
+}
+
 /* ---------------- early-boot nosvs.on + auto-open thread ---------------- */
 /* Runs at ~9-10 s after boot (before CPL_AUTO_DELAY_S and well before iSpeech starts). */
 static void nosvs_apply() {
@@ -696,8 +719,12 @@ static void nosvs_apply() {
 }
 
 static void* ao_thread(void*) {
+    int ptt_ok = ptt_stock_write();
     nosvs_apply();
-    for (int i = 0; i < CPL_AUTO_DELAY_S && !g_ao_quit; ++i) sleep(1);
+    for (int i = 0; i < CPL_AUTO_DELAY_S && !g_ao_quit; ++i) {
+        sleep(1);
+        if (!ptt_ok) ptt_ok = ptt_stock_write();           /* /mnt/hbdebug not there yet */
+    }
     if (g_ao_quit || !sh_app) return 0;
     int waiting = 0, crash_logged = 0;
     while (!g_ao_quit && sh_app && !sh_hmi) {
@@ -739,6 +766,7 @@ extern "C" void* cpl_create(bmw::IDispatcher& dispatcher, const char* name,
     sh_add(app, ACTION_AUTO, &onAuto);
     sh_add(app, ACTION_LOGS, &onLogs);
     key_handlers(app);
+    ptt_stock_capture(dlopen(0, 2));
     location_init(app);
     sh_hmi_tid = pthread_self();
     sh_ui_ready = (pthread_mutex_init(sh_ui_mtx, 0) == 0);

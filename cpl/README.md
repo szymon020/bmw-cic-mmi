@@ -120,8 +120,9 @@ the car's `dvd_dm642.bin` (a link in RAM, `dspload on`), and both hook the same 
   Auto hooks the skip keys and the voice key at its first Connect of a boot and keeps them. A CarPlay session that
   finds Android Auto's hook goes in front of it: what CarPlay does not take goes on to Android Auto's hook (which
   gives it to the CIC), and at the end of the session the key goes back to Android Auto's hook. For the voice key
-  CarPlay needs the CIC's own handler, which it remembers in `/mnt/hbdebug/cpl/ptt_stock.bin` from any session that
-  found it free.
+  CarPlay needs the CIC's own handler, which it remembers in `/mnt/hbdebug/cpl/ptt_stock.bin`: CPPlugin.so reads it
+  when it is loaded at boot (before Android Auto's autoconnect can hook the key) and any session that finds it free
+  writes it too.
 - **Video and the stop file.** CarPlay has its own ring `/cpl_live` and stop file `/dev/shmem/cpl.live.stop`; Android
   Auto's `/cicaa_live` is only looked at. CarPlay does not start its `cicaalive` or relink the DSP while Android Auto's
   `cicaalive` reads `/cicaa_live`.
@@ -133,9 +134,9 @@ Known limitations (Android Auto itself does not check for CarPlay):
   the phone gone).
 - If Android Auto's first Connect of a boot falls inside a CarPlay session, Android Auto has no steering-wheel keys
   until the next CIC reboot (it tries to hook them only once).
-- The voice key goes to Siri after Android Auto was used only if CarPlay has remembered the CIC's handler (any earlier
-  CarPlay session that started before Android Auto's first Connect of its boot); until then, in such a boot, the voice
-  key starts BMW voice control during CarPlay. The skip keys do not need this.
+- The voice key goes to Siri while Android Auto's hook is in the entry only if the CIC's handler is remembered
+  (normally from the boot itself, see above; `plugin.log`: `voice key: HmiMain's handler remembered`). If it is not,
+  the voice key starts BMW voice control during CarPlay in that boot. The skip keys do not need this.
 
 ## Troubleshooting
 

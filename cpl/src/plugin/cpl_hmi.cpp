@@ -559,6 +559,7 @@ static void visible_event(int vis) {
 #include "iba_marshal.h"
 #include "iba_profiles.h"
 #include "ptt_scan.h"
+#include "ptt_stock.h"
 #include "mfl_roller.h"
 #include "tui_key_scan.h"
 #include "cpl_buttons.h"
@@ -3060,7 +3061,7 @@ struct MflBtnState {
     int cic_home_armed;  /* fire CIC Home on release */
     int cic_down;        /* last value the original handler decoded (stock CIC) */
 };
-static const char kPttVtable[] = "_ZTVN22CPxyControlElementsMFL11CPTTButton1E";
+static const char kPttVtable[] = CPL_PTT_VTABLE_SYM;
 static const char kTelVtable[] = "_ZTVN22CPxyControlElementsMFL16CTelephoneButtonE";
 static MflBtnState g_ptt;
 static MflBtnState g_tel;
@@ -3191,39 +3192,9 @@ static int ptt_hook(void* self, void* msg) {
 static int tel_hook(void* self, void* msg) {
     return mfl_btn_hook(&g_tel, CPL_BTN_MFL_TEL, "tel_mfl", "KEY tel_mfl (BMW phone)", self, msg);
 }
-/* HmiMain's own handler of a vtable entry, remembered across boots (path: CPL_PTT_STOCK) for when a CarPlay session
- * finds another plugin's hook in the entry: 4 words, magic, the vtable's address, an FNV-1a of its first 8 words
- * (the same HmiMain build), the handler. Read back only for that vtable and build, and used only if ptt_scan accepts
- * the handler again. */
-#define CPL_STOCK_MAGIC 0x54505043UL                       /* "CPPT" */
-static unsigned long vt_sig(const unsigned long* vt) {
-    unsigned long h = 0x811c9dc5UL;
-    for (int i = 0; i < 8; ++i) h = (h ^ vt[i]) * 0x01000193UL;
-    return h;
-}
-static unsigned long stock_load(const char* path, const unsigned long* vt) {
-    unsigned long w[4];
-    int f = open(path, 0 /* O_RDONLY */);
-    if (f < 0) return 0;
-    int n = read(f, w, sizeof w);
-    close(f);
-    if (n != (int)sizeof w || w[0] != CPL_STOCK_MAGIC || w[1] != (unsigned long)vt || w[2] != vt_sig(vt)) return 0;
-    return w[3];
-}
-static void stock_save(const char* path, const unsigned long* vt, unsigned long h) {
-    if (stock_load(path, vt) == h) return;
-    unsigned long w[4];
-    w[0] = CPL_STOCK_MAGIC; w[1] = (unsigned long)vt; w[2] = vt_sig(vt); w[3] = h;
-    int f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (f < 0) return;
-    int ok = write(f, w, sizeof w) == (int)sizeof w;
-    if (ok) fsync(f);
-    close(f);
-    if (!ok) unlink(path);
-}
 /* stock_path: where HmiMain's handler is remembered (0: not remembered). Another plugin's hook in the entry (AAPlugin's
  * voice-key hook, kept from its first Connect until it is unloaded) cannot be scanned; with the handler remembered from
- * an earlier session (this boot's or an earlier one's), ours goes in front of that hook (fns.handler) and decodes with
+ * an earlier session or by CPPlugin.so at boot (ptt_stock.h), ours goes in front of that hook (fns.handler) and decodes with
  * HmiMain's functions found in the remembered handler. Without it: no hook, as before. */
 static void mfl_btn_install(MflBtnState* st, int btn_id, const char* vtable_sym, MsgHandler hook_fn,
                             void* self, const char* name, const char* no_vt_code, const char* bad_h_code,
