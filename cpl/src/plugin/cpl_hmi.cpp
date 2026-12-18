@@ -868,11 +868,12 @@ static unsigned iba_handle() {
 }
 static int g_dsp_pid = 0;
 static int g_dsp_attempted = 0;
-/* Another process reading the /cicaa_live ring (another cicaalive, e.g. from another plugin or an earlier HmiMain):
- * its pid, else 0. The ring header (aa_ring.h): magic, size, wpos, rpos, reader_pid (set by cicaalive while attached,
- * 0 when it leaves). A pid left behind by a killed cicaalive is not alive any more (kill(pid, 0) -> ESRCH). */
-static int foreign_live() {
-    int fd = shm_open(CPL_LIVE_RING, 0 /* O_RDONLY */, 0);
+/* Another cicaalive attached to a video ring: CarPlay's own ring (an earlier HmiMain's cicaalive) or Android Auto's
+ * (/cicaa_live, only looked at: opened read-only, never created): its pid, else 0. The ring header (aa_ring.h): magic,
+ * size, wpos, rpos, reader_pid (set by cicaalive while attached, 0 when it leaves). A pid left behind by a killed
+ * cicaalive is not alive any more (kill(pid, 0) -> ESRCH). */
+static int ring_reader(const char* name) {
+    int fd = shm_open(name, 0 /* O_RDONLY */, 0);
     if (fd < 0) return 0;
     void* m = mmap(0, 4096, 0x100 /* QNX PROT_READ */, 1 /* MAP_SHARED */, fd, 0);
     close(fd);
@@ -883,6 +884,10 @@ static int foreign_live() {
     if (pid <= 0 || pid == g_dsp_pid) return 0;
     if (kill(pid, 0) == 0 || errno != ESRCH) return pid;
     return 0;
+}
+static int foreign_live() {
+    int pid = ring_reader(CPL_LIVE_RING);
+    return pid ? pid : ring_reader(CPL_AA_LIVE_RING);
 }
 /* Video latency default: CPL_VLEAD_MS (cpl_paths.h, 150 ms), overridden by vlead_ms.txt. */
 /* A whole-number file in [lo, hi] (unit: " ms", or "" for a plain number); missing -> def; anything else is

@@ -1,13 +1,13 @@
 /* cicaalive: live CarPlay H.264 -> TI DM642 DSP (picture only, no audio track), own dspipc writer.
  *
  * Started by CarPlay's CPPlugin (spawnl "live" <logfile> [options]). Without logfile nothing
- * is written. Stops when /dev/shmem/aap.stop exists or the parent (HmiMain) exits.
+ * is written. Stops when /dev/shmem/cpl.live.stop exists or the parent (HmiMain) exits.
  * Video-only: CarPlay audio is played via the DRA300 (libcicplay), and the DSP starts its
  * A/V clock on video alone (dspload's AVPipeReady patch). The audio ring stays unopened.
  *
  * Protocol = BMW writer_dm642.so: dspipc_create dm642.0, alloc 0x840c shm, command
  * channels 0x15/0x14, stream channel 0x20, 0x8400-byte 'MPEG' packets of MRAE
- * entries, one in flight, buffer-return ack. Input = shm ring /cicaa_live
+ * entries, one in flight, buffer-return ack. Input = shm ring /cpl_live
  * (avcC + length-prefixed frames), filled by libcicplay. */
 #include <stdio.h>
 #include <stdlib.h>

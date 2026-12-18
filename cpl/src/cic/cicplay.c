@@ -12,7 +12,7 @@
  * The platform backends are the CIC's (this directory): usb_iphone_qnx.c,
  * video_dsp.c, audio_dsp.c, cic_entropy.c.
  *
- * The media backends (video_dsp.c: the /cicaa_live ring that cicaalive reads
+ * The media backends (video_dsp.c: the /cpl_live ring that cicaalive reads
  * and feeds to the DM642; audio_dsp.c + audio_dra300.c: the DRA300's decoder 3,
  * CarPlay's only sound path) are opened only while CPPlugin holds the CIC's
  * video route (cicplay_video_route(1), after its busy checks passed) and
@@ -1687,7 +1687,7 @@ static void *worker(void *arg)
     ac.microphone = true;     /* FACBMIC voice 2 (voice_qnx.c) */
     offer_codecs(&ac, wireless);
     ac.screen_idle_timeout_ms = wireless ? 10000 : 0;
-    ac.video_length4 = true;  /* keep wire 4-byte NAL lengths straight into /cicaa_live */
+    ac.video_length4 = true;  /* keep wire 4-byte NAL lengths straight into /cpl_live */
     ac.mfi = mfi;
     struct cpl_oem_icon_set oem_icons;
     if (cpl_oem_icon_load_dir(CPL_ICONS_DIR, CPL_OEM_LABEL, &oem_icons) > 0) {

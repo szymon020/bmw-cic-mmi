@@ -7,7 +7,7 @@
  *    Host block at +0x000 (written here, master-read by the DSP before each picture),
  *    DSP block at +0x040 (master-written by the DSP, polled by the flip thread).
  *  - Bootstrap: an SEI user_data_unregistered NAL (cpr_sei_build) that video_dsp.c puts in
- *    the /cicaa_live frame record of every IDR: session id + the mailbox's bus address.
+ *    the /cpl_live frame record of every IDR: session id + the mailbox's bus address.
  *  - PCI: Carmine's BAR2 (10cf:202b) CPU and PCI bases, read once with pci_attach_device,
  *    to turn the displayable's VRAM paddr into the bus address the DSP writes to.
  *
@@ -68,7 +68,7 @@
 enum {
     CPR_H_MAGIC = 0, CPR_H_VERSION, CPR_H_CFG_SEQ, CPR_H_ENABLE, CPR_H_FMT, CPR_H_WIDTH,
     CPR_H_HEIGHT, CPR_H_STRIDE, CPR_H_BUF0, CPR_H_BUF1, CPR_H_ACK_SEQ, CPR_H_SESSION,
-    /* +0x30: access units put into /cicaa_live since the current session's first SEI
+    /* +0x30: access units put into /cpl_live since the current session's first SEI
      * (that IDR record is 1); 0 from the session's start until then. One aligned store
      * per frame record (cpr_frame_sent); the DSP reads the block twice until both reads
      * agree, and skips the output while sent - decoded >= 2. */
@@ -102,7 +102,7 @@ enum {
  * (32 bytes) by the DSP on its first pass and every 16th: magic, version, session (= the SEI's),
  * enable, period_ms (10..100; 0 -> 20), +0x094..+0x09f reserved 0. The DSP publishes the clock
  * block at +0x0a0 only while magic, version and session match and enable is 1. cicaalive reads it
- * via the /cicaa_live ring header (video_dsp.c): pad[0] CPC_OFFER_MAGIC, pad[1] the mailbox's
+ * via the /cpl_live ring header (video_dsp.c): pad[0] CPC_OFFER_MAGIC, pad[1] the mailbox's
  * physical address, pad[2] the session. */
 #define CPC_HOST_MAGIC   0x48435043u     /* bytes "CPCH" */
 #define CPC_DSP_MAGIC    0x44435043u     /* bytes "CPCD" */
@@ -152,7 +152,7 @@ uint32_t cpr_mailbox_bus(void);
 void cpr_set_stream_on(int on);
 int cpr_stream_on(void);
 
-/* video_open (a new /cicaa_live stream): a new session id (never 0, never the last one),
+/* video_open (a new /cpl_live stream): a new session id (never 0, never the last one),
  * written to the host block's session word. Returns it, or 0 when the route is off. */
 uint32_t cpr_session_begin(void);
 /* The current session id (0 = none) and a counter that changes with every new session. */

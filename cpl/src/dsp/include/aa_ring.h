@@ -5,7 +5,7 @@
 #ifndef AA_RING_H
 #define AA_RING_H
 #include <stdint.h>
-#define RING_NAME   "/cicaa_live"
+#define RING_NAME   "/cpl_live"      /* CarPlay's own name (cpl_paths.h CPL_LIVE_RING), not libcicaa's /cicaa_live */
 #define RING_MAGIC  0x4c495631u   /* 'LIV1' */
 #define RING_DATA   (2u*1024u*1024u)
 #define RING_CFGMAX 512u

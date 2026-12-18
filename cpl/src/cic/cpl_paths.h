@@ -211,17 +211,23 @@
 /* CarPlay's DSP pieces, installed into CPL_DIR so CarPlay and Android Auto
  * remain separate plugins with their own copies (CarPlay never touches
  * /mnt/hbdebug/aap): cicaalive (DSP writer; for CarPlay it reads only the
- * /cicaa_live video ring) and dspload with the patched DM642 image (wide H.264
- * + c64avc decoder, CPL_DIR/h264blob.bin). Shared with AA at run time, by
- * name: the ring and the stop file (cicaalive stops when CPL_LIVE_STOP exists;
- * its name is fixed in cicaalive: AAP_STOP). */
+ * CPL_LIVE_RING video ring) and dspload with the patched DM642 image (wide H.264
+ * + c64avc decoder, CPL_DIR/h264blob.bin). The ring and the stop file have
+ * names of their own, not Android Auto's (/cicaa_live, /dev/shmem/aap.stop):
+ * AAPlugin takes a /cicaa_live with a stream config in it for its own phone's
+ * picture and starts its display, and its stop file would stop our cicaalive.
+ * The names are fixed in cicaalive too (src/dsp/include: aa_ring.h RING_NAME,
+ * aap_paths.h AAP_STOP) and in dsp_ring.h: change them together.
+ * CPL_AA_LIVE_RING is only looked at (read-only, never created): a cicaalive
+ * attached there is Android Auto's, driving the DSP. */
 #define CPL_LIVE CPL_DIR "/cicaalive"
 #define CPL_DSPLOAD CPL_DIR "/dspload"
 #define CPL_DSP_IMG CPL_DIR "/dvd_dm642_cpl.bin"
-#define CPL_LIVE_STOP "/dev/shmem/aap.stop"
-#define CPL_LIVE_RING "/cicaa_live"
+#define CPL_LIVE_STOP "/dev/shmem/cpl.live.stop"
+#define CPL_LIVE_RING "/cpl_live"
+#define CPL_AA_LIVE_RING "/cicaa_live"
 #define CPL_LIVE_MAGIC                                                         \
-  0x4c495631u /* ring_hdr.magic, 'LIV1' (libcicaa aa_ring.h) */
+  0x4c495631u /* ring_hdr.magic, 'LIV1' (both rings) */
 /* Android Auto's patched DSP image (only looked at, never opened or written): when it is there, AAPlugin is
  * installed, and a CarPlay session gives the DSP link back when it ends (dspload release), since AAPlugin's dspload
  * links only over the stock image. */

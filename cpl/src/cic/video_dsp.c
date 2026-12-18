@@ -1,7 +1,7 @@
 /* CarPlay screen -> the CIC's DM642 DSP (implements video.h).
  *
- * Writes the /cicaa_live ring that cicaalive (the Android Auto plugin's DSP
- * writer, aa/src/cicaalive) reads, in libcicaa's format
+ * Writes the /cpl_live ring that CarPlay's cicaalive (the Android Auto
+ * plugin's DSP writer with our changes, src/dsp/cicaalive) reads, in libcicaa's format
  * (dsp_ring.h), so cicaalive drives the DSP unchanged:
  *   - the phone's avcC -> the one-SPS/one-PPS avcC libcicaa builds, in the
  *     ring header (cfg, cfg_len, cfg_gen++), with the SPS's size in

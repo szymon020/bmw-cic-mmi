@@ -5,6 +5,9 @@
  *
  * The layout is a copy of libcicaa's aa_ring.h (LIVE1, /cicaa_live), field
  * for field, so that cicaalive reads it unchanged. Do not change it here alone.
+ * Its name is CarPlay's own (CPL_LIVE_RING in cpl_paths.h, RING_NAME in
+ * src/dsp/include/aa_ring.h for CarPlay's cicaalive), not libcicaa's
+ * /cicaa_live: AAPlugin would take a stream config there for its own picture.
  * One producer: CarPlay and Android Auto must not run at the same time. */
 #ifndef CIC_DSP_RING_H
 #define CIC_DSP_RING_H
@@ -12,8 +15,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* ---- /cicaa_live: H.264 for cicaalive (aa_ring.h) ---- */
-#define DSP_VRING_NAME   "/cicaa_live"
+/* ---- /cpl_live: H.264 for cicaalive (aa_ring.h) ---- */
+#define DSP_VRING_NAME   "/cpl_live"
 #define DSP_VRING_MAGIC  0x4c495631u   /* 'LIV1' */
 #define DSP_VRING_DATA   (2u * 1024u * 1024u)
 #define DSP_VRING_CFGMAX 512u
