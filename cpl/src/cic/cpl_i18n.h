@@ -165,36 +165,19 @@ static const struct cpl_tr kCplTr[] = {
 /* Group 3, only in libcicplay.so: the settings pages (the Settings button). Laid out like group 1: a line per
  * language (en de fr it es nl pt pl), CPL_S_WORDS words on each, in CPL_S_* order, separated by '|'. */
 enum {
-    CPL_S_FPS, CPL_S_AUDIO, CPL_S_MIRROR, CPL_S_AUTO, CPL_S_DRIVE, CPL_S_LOGS, CPL_S_ON, CPL_S_OFF, CPL_S_LEFT,
-    CPL_S_RIGHT, CPL_S_NOTE, CPL_S_SAVED, CPL_S_NOT_SAVED, CPL_S_CRASH, CPL_S_NO_HMI, CPL_S_NO_USB, CPL_S_PAUSE,
-    CPL_S_GAIN, CPL_S_SAVED_NOW, CPL_S_WORDS
+    CPL_S_GAIN, CPL_S_OFF, CPL_S_LOGS, CPL_S_AUTO, CPL_S_NOT_SAVED, CPL_S_CRASH, CPL_S_NO_HMI, CPL_S_NO_USB, CPL_S_PAUSE,
+    CPL_S_WORDS
 };
 static const char kCplSetWords[] =
-    CPL_MSG_S_FPS "|" CPL_MSG_S_AUDIO "|" CPL_MSG_S_MIRROR "|" CPL_MSG_S_AUTO "|" CPL_MSG_S_DRIVE "|" CPL_MSG_S_LOGS "|"
-    CPL_MSG_S_ON "|" CPL_MSG_S_OFF "|" CPL_MSG_S_LEFT "|" CPL_MSG_S_RIGHT "|" CPL_MSG_S_NOTE "|" CPL_MSG_S_SAVED "|"
-    CPL_MSG_S_NOT_SAVED "|" CPL_MSG_AUTO_CRASH "|" CPL_MSG_AUTO_NO_HMI "|" CPL_MSG_AUTO_NO_USB "|" CPL_MSG_AUTO_PAUSE "|"
-    CPL_MSG_S_GAIN "|" CPL_MSG_S_SAVED_NOW "\n"   /* en */
-    "Max. FPS|Audiopuffer|Bildschirmsynchronisierung|Autostart|Lenkrad|Protokolle|Ein|Aus|Links|Rechts|"
-    "* = ab dem nächsten Verbinden|Gespeichert, ab Neuverbinden|"
-    "Nicht gespeichert|Absturz|HMI fehlt|USB fehlt|Pause|Lautstärkeanhebung|Gespeichert\n"   /* de */
-    "FPS max.|Tampon audio|Recopie de l'écran|Ouverture auto|Volant|Journaux|Activé|Désactivé|À gauche|À droite|"
-    "* = à la prochaine connexion|Enregistré, à la reconnexion|"
-    "Non enregistré|plantage|HMI absent|USB absent|pause|Amplification du son|Enregistré\n"   /* fr */
-    "FPS max|Buffer audio|Duplica schermo|Avvio automatico|Volante|Registri|Attivo|Disattivo|A sinistra|A destra|"
-    "* = al prossimo collegamento|Salvato, alla riconnessione|"
-    "Non salvato|errore|HMI assente|USB assente|pausa|Aumento del volume|Salvato\n"   /* it */
-    "FPS máx.|Búfer de audio|Duplicar pantalla|Autoinicio|Volante|Registros|Activado|Desactivado|A la izquierda|"
-    "A la derecha|* = en la próxima conexión|"
-    "Guardado, al reconectar|No guardado|bloqueo|HMI ausente|USB ausente|pausa|Refuerzo de volumen|Guardado\n"   /* es */
-    "Max. FPS|Audiobuffer|Schermsynchronisatie|Auto-openen|Stuur|Logbestanden|Aan|Uit|Links|Rechts|"
-    "* = bij volgende verbinding|Opgeslagen, na herverbinden|"
-    "Niet opgeslagen|crash|HMI ontbreekt|USB ontbreekt|pauze|Volumeversterking|Opgeslagen\n"   /* nl */
-    "FPS máx.|Buffer de áudio|Duplicação do ecrã|Início auto|Volante|Registos|Ligado|Desligado|À esquerda|À direita|"
-    "* = na próxima ligação|Guardado, na próxima ligação|"
-    "Não guardado|falha|HMI ausente|USB ausente|pausa|Reforço de volume|Guardado\n"   /* pt */
-    "Maks. FPS|Bufor dźwięku|Dublowanie ekranu|Autostart|Kierownica|Logi|Włączone|Wyłączone|Po lewej|Po prawej|"
-    "* = od nast. połączenia|Zapisano, od nast. połączenia|"
-    "Nie zapisano|awaria|brak HMI|brak USB|pauza|Wzmocnienie dźwięku|Zapisano\n";   /* pl */
+    CPL_MSG_S_GAIN "|" CPL_MSG_S_OFF "|" CPL_MSG_S_LOGS "|" CPL_MSG_S_AUTO "|" CPL_MSG_S_NOT_SAVED "|"
+    CPL_MSG_AUTO_CRASH "|" CPL_MSG_AUTO_NO_HMI "|" CPL_MSG_AUTO_NO_USB "|" CPL_MSG_AUTO_PAUSE "\n"   /* en */
+    "Lautstärkeanhebung|Aus|Protokolle|Autostart|Nicht gespeichert|Absturz|HMI fehlt|USB fehlt|Pause\n"   /* de */
+    "Amplification du son|Désactivé|Journaux|Ouverture auto|Non enregistré|plantage|HMI absent|USB absent|pause\n"   /* fr */
+    "Aumento del volume|Disattivo|Registri|Avvio automatico|Non salvato|errore|HMI assente|USB assente|pausa\n"   /* it */
+    "Refuerzo de volumen|Desactivado|Registros|Autoinicio|No guardado|bloqueo|HMI ausente|USB ausente|pausa\n"   /* es */
+    "Volumeversterking|Uit|Logbestanden|Auto-openen|Niet opgeslagen|crash|HMI ontbreekt|USB ontbreekt|pauze\n"   /* nl */
+    "Reforço de volume|Desligado|Registos|Início auto|Não guardado|falha|HMI ausente|USB ausente|pausa\n"   /* pt */
+    "Wzmocnienie dźwięku|Wyłączone|Logi|Autostart|Nie zapisano|awaria|brak HMI|brak USB|pauza\n";   /* pl */
 
 /* Appends settings word (CPL_S_*) in lang to out (at most cap - 1 bytes in all); returns the new length. */
 static unsigned cpl_set_put(char *out, unsigned len, unsigned cap, int word, int lang) {

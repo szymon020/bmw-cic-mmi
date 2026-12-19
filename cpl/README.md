@@ -95,29 +95,29 @@ If `CHmiApplicationManager` cannot be resolved at runtime, `menu` and any `cic_h
 ## Settings on the CIC (Settings button)
 
 The CarPlay page has three buttons, Connect, Disconnect and **Settings**, then a blank line and the status line
-("Waiting" while there is nothing else to say). Settings opens a page with one row per setting and its current value;
-pushing a row opens that setting's choices with the current one marked (•), and pushing a choice picks it and goes back
-to the list, which shows the new value. Back goes up one page:
+("Waiting" while there is nothing else to say). Settings opens a page with three rows. Volume boost shows its value;
+pushing it opens a page with Off, +3, +6 and +9 dB, the current one ticked, and pushing one picks it and goes back to
+the list. Logging and Auto-open have BMW's own checkbox: pushing one switches it on or off, and the list stays open.
+Back goes up one page:
 
-| Row | Choices | File in `/mnt/hbdebug/cpl` | Takes effect |
-| --- | --- | --- | --- |
-| Max FPS | 10, 15, 20, 25, 30, 45, 60 | `maxfps.txt` | next Connect |
-| Audio buffer | 200, 300, 400, 500, 700, 1000 ms | `dra300_ms.txt` | next Connect |
-| Volume boost | Off, +3, +6, +9 dB | `media_gain_db.txt` (`3`, `6` or `9`) | at once |
-| Screen mirroring | On / Off | `mirror.on` | next Connect |
-| Steering wheel | Left / Right | `drive.txt` | next Connect |
-| Auto-open | On / Off | `autostart.off` | at once |
-| Logging | On / Off | `logs.on` | at once |
+| Row | File in `/mnt/hbdebug/cpl` | Takes effect |
+| --- | --- | --- |
+| Volume boost | `media_gain_db.txt` (`3`, `6` or `9`) | at once |
+| Logging | `logs.on` (on) | `plugin.log` at once, the session's logs (`cicplay.log` and the rest) from the next Connect |
+| Auto-open | `autostart.off` (off) | at once |
 
-The rows that wait for the next Connect carry a `*`, and the line under the list says so. The first five files are
-written by a thread of their own (temporary file, then rename), never by the HMI thread; the line under the list shows
-"Saved", "Saved, from the next Connect" or "Not saved" when that is done. If auto-open cannot run, its row
-says why: "Auto-open: Off (crash)", "(noHMI)", "(noUSB)" or "(pause)". A stick installed later still sets these files
-from its `CPLSET/`: `dra300_ms.txt` and the files its `switches.list` names (`maxfps.txt`, `autostart.off`, `mirror.on`,
-`media_gain_db.txt`) as the stick has them, removed when it has none; `drive.txt` and `logs.on` only when the stick has
-them. The pages are plain RHMI states with buttons and labels, like the main page, opened with their actionEvent. Each
-page's title is its hmiState's `textModel` (BMW's RHMI attribute for a state's title, so it can be translated), with the
-English title in `text`; the texts come from libcicplay.so, which the Settings button loads as Connect does.
+The tick is how the setting really is: if its file cannot be written or removed, the setting and its tick stay as they
+were (the boost goes back to the one in the file) and the line under the rows says "Not saved". If auto-open cannot run,
+its row says why: "Auto-open (crash)", "(noHMI)", "(noUSB)" or "(pause)"; after a crash and while paused its tick is
+off. Everything else is set from the stick's `CPLSET/`. A stick installed later also sets these three: `autostart.off`
+and `media_gain_db.txt` as the stick has them, `logs.on` only when the stick has it.
+
+The pages are plain RHMI states. Logging and Auto-open are `checkbox` components, the boosts `radiobutton`: `model` is a
+`raBoolModel` (the tick, sent with `PluginApp::updateModel(unsigned, bool)`), `textModel` the text. HmiMain does not
+move the tick when a row is pushed, it only shows the model. A page's title is its hmiState's `textModel`, so it can be
+translated, with the English title in `text`. The texts and ticks come from libcicplay.so, which the Settings button
+loads as Connect does; should HmiMain lack that `updateModel`, what is on has a `*` before its name. The boost is used
+at once and its file written by a thread of its own (temporary file, then rename).
 
 ### Volume boost
 

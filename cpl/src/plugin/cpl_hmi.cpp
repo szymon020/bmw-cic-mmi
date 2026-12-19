@@ -46,7 +46,6 @@ int munmap(void*, unsigned int);
 int* __get_errno_ptr(void);
 }
 #define errno (*__get_errno_ptr())
-#define ENOENT 2
 #define ESRCH 3
 #define ECHILD 10
 #define EINTR 4
@@ -280,6 +279,7 @@ static void ui_send(void* a, unsigned m, const char* v, int remember) {
     g_host.ui(a, m, out);
 }
 static void ui(void* a, unsigned m, const char* v) { ui_send(a, m, v, 1); }
+static inline int host_tick(void* a, unsigned m, int on) { return a && g_host.tick && g_host.tick(a, m, on); }
 static inline void host_trigger(void* a, unsigned e) { if (a && g_host.trigger_event) g_host.trigger_event(a, e); }
 static inline void location_activate(void* a) { if (a && g_host.location_activate) g_host.location_activate(a); }
 static int spawn(void* (*fn)(void*)) {
@@ -4089,99 +4089,54 @@ static void hmi_on_disconnect(void* app) {
 static int ao_is_off() {
     int s = g_ao_state;
     return s == AO_WAIT ? file_exists(CPL_AUTO_OFF) || file_exists(CPL_AUTO_MARK)
-                        : s == AO_OFF || s == AO_CRASH || s == AO_PAUSED;
+         : s == AO_NOHMI ? g_ao_off || g_ao_crash
+                         : s == AO_OFF || s == AO_CRASH || s == AO_PAUSED;
 }
-/* 1 ok, 0 autostart.off could not be written or removed (it still acts until the CIC restarts). */
+/* 1 ok; 0 its files could not be changed: auto-open then stays as it is. */
 static int ao_set(int on) {
     if (on) {
         if (!g_ao_running) unlink(CPL_AUTO_MARK);
         unlink(CPL_AUTO_OFF);
+        if (file_exists(CPL_AUTO_OFF) || (!g_ao_running && file_exists(CPL_AUTO_MARK))) return 0;
         g_ao_off = 0; g_ao_crash = 0; g_ao_fails = 0; g_ao_usb_tries = 0; g_ao_lib_failed = 0;
         g_ao_state = AO_WAIT;   /* the auto-open thread tells within a second how it is */
         clog("Auto-open on");
-        return !file_exists(CPL_AUTO_OFF);
+        return 1;
     }
+    if (!touch(CPL_AUTO_OFF, 1)) return 0;
     g_ao_off = 1; g_ao_state = AO_OFF;
     clog("Auto-open off");
-    return touch(CPL_AUTO_OFF, 1) != 0;
+    return 1;
 }
-/* ---------------- Settings button and its pages (CPPlugin.xml 520..547, 550..595, 600..695) ---------------- */
-/* Main page: Settings (action 520) opens page 600, one row per setting with its value (rows 521..526, 585) and a note.
- * A row opens the setting's own page with its choices: 610 (Max FPS, 527..533), 620 (audio buffer, 534..539), 630, 660,
- * 670, 680 (two choices each, 540..547: mirroring, steering wheel, auto-open, logging), 690 (volume boost, 586..589),
- * the current one marked.
- * Pressing one picks it and goes back to page 600, where the note tells when it was saved; Back goes up one page.
- * Pages are opened with their actionEvent (triggerEvent, as page 410 is); only hmiState, button, label and raDataModel
- * are used, as on the main page. A page's title is its hmiState's textModel, BMW's attribute for that; its text= is
- * the English one. Runs on the HMI thread (CPPlugin.so's onSetting). Max FPS, audio buffer, mirroring and steering
- * wheel are files read at Connect: written by set_writer (a thread of its own, temporary file + rename), so a sleeping
- * HDD never holds the HMI thread. The volume boost is a file too, but acts at once, as auto-open and logging do; the
- * rows that wait for the next Connect carry a '*', which the note explains. */
+/* ---------------- Settings button and its pages (CPPlugin.xml 520..527, 550..565, 600..615) ---------------- */
+/* Main page: Settings (action 520) opens page 600: Volume boost (523) with its value, Logging (521) and Auto-open
+ * (522), one press on or off, and a note that is only there when a change could not be saved. Volume boost opens page
+ * 610 (524..527: off, 3, 6, 9 dB); a choice there goes back to page 600. Pages are opened with their actionEvent
+ * (triggerEvent, as page 410 is). Logging and Auto-open are BMW's checkboxes, the boosts its radiobuttons: model is a
+ * raBoolModel, the tick, textModel the text. HmiMain does not move the tick on a press, it only shows the model, so
+ * the tick is what this code last sent: how the setting really is. A page's title is its hmiState's textModel; its
+ * text= is the English one. Runs on the HMI thread (CPPlugin.so's onSetting). The boost acts at once; its file is
+ * written by gain_writer, a thread of its own, so a sleeping HDD does not hold up a try by ear. */
 enum {
-    SET_ROWS = 7, SET_FPS_N = 7, SET_AUD_N = 6, SET_GAIN_N = 4, SET_ACTIONS = 33,
-    SET_A_GAIN = 28,                                       /* its row's action (585), then its choices */
-    SET_M_ROW = 550, SET_M_NOTE = 556, SET_M_TITLE = 584,  /* page 600: rows 550..555, note, title */
-    SET_M_FPS = 557, SET_M_AUD = 565, SET_M_TGL = 572,     /* each choices page: its title, then its choices */
-    SET_M_GROW = 590, SET_M_GAIN = 591,                    /* volume boost: its row on page 600; its title, choices */
-    SET_EV_PAGE = 650, SET_EV_ROW = 651                    /* 651..657: the choices pages, by row */
+    SET_GAIN_N = 4, SET_ACTIONS = 4 + SET_GAIN_N,
+    SET_M_TITLE = 550, SET_M_LOGS = 551, SET_M_AUTO = 552, SET_M_NOTE = 553, SET_M_GAIN = 554,   /* page 600 */
+    SET_M_GAIN_TITLE = 555, SET_M_GAIN_N = 556,                                /* page 610: its title, 556..559 */
+    SET_T_LOGS = 560, SET_T_AUTO = 561, SET_T_GAIN_N = 562,                    /* ticks; 562..565 */
+    SET_EV_PAGE = 650, SET_EV_GAIN = 651
 };
-/* Rows: first the four files read at Connect, then those that act at once (the page shows SR_GAIN third). */
-enum { SR_FPS, SR_AUDIO, SR_MIRROR, SR_DRIVE, SR_AUTO, SR_LOGS, SR_GAIN };
-static const unsigned char kSetWord[SET_ROWS] = {CPL_S_FPS, CPL_S_AUDIO, CPL_S_MIRROR, CPL_S_DRIVE, CPL_S_AUTO, CPL_S_LOGS, CPL_S_GAIN};
-static const unsigned short kSetFps[SET_FPS_N] = {10, 15, 20, 25, 30, 45, 60};
-static const unsigned short kSetAudMs[SET_AUD_N] = {200, 300, 400, 500, 700, 1000};
-static const char* const kSetFile[SET_ROWS] = {CPL_FPS_TXT, CPL_DRA300_MS_TXT, CPL_MIRROR_ON, CPL_DRIVE_TXT, 0, 0,
-                                               CPL_MEDIA_GAIN_TXT};   /* by row; 0: not set_writer's */
-static volatile int g_set_val[SET_ROWS];       /* fps, ms, mirror 0/1, drive 0 LHD / 1 RHD, auto-open 0/1, logs 0/1, dB */
-static volatile int g_set_note = 0;            /* page 600's note: 0 what '*' means, 1 saved, 2 not saved, 3 saved and
-                                                  already in use */
-static volatile int g_set_row = -1;            /* the row whose choices page was opened last */
-static volatile int g_set_shown = 0;           /* the pages have been filled in once */
-static volatile int g_wide = 0;                /* CPPlugin.so handles any UTF-8 text (it told us the language) */
+static volatile int g_set_gain = 0;      /* the boost, dB */
+static volatile int g_set_auto = 0;      /* auto-open's tick */
+static volatile int g_set_failed = 0;    /* the last change could not be saved */
+static volatile int g_set_shown = 0;     /* the pages have been filled in once */
 static unsigned long g_set_mtx[16];
 static volatile int g_set_mtx_ready = 0;
-static int g_set_want[SET_ROWS];               /* under g_set_mtx: values waiting for set_writer, by row */
-static unsigned g_set_dirty = 0, g_set_busy = 0;
+static int g_gain_want = -1, g_gain_busy = 0;   /* under g_set_mtx: the boost waiting for gain_writer, -1 none; it runs */
 
-/* The first number in a file, or def (no file, no number). */
-static int set_read_int(const char* path, int def) {
-    int f = open(path, 0 /* O_RDONLY */);
-    if (f < 0) return def;
-    char b[16]; int n = read(f, b, sizeof b - 1); close(f);
-    int v = 0, k = 0;
-    for (; k < n && b[k] == ' '; ++k) {}
-    int start = k;
-    for (; k < n && b[k] >= '0' && b[k] <= '9' && v < 100000; ++k) v = v * 10 + (b[k] - '0');
-    return k > start ? v : def;
+/* A row's tick; b: the start of its text, a '*' if HmiMain cannot be told the tick. */
+static unsigned set_tick(void* app, unsigned model, int on, char* b, unsigned cap) {
+    return host_tick(app, model, on) || !on ? 0 : put_cap(b, 0, cap, "* ");
 }
-static void set_load() {
-    unsigned busy = 0;
-    if (g_set_mtx_ready) { pthread_mutex_lock(g_set_mtx); busy = g_set_busy; pthread_mutex_unlock(g_set_mtx); }
-    if (!busy) {   /* else set_writer is still at it: the files are older than g_set_val */
-        g_set_val[SR_FPS] = set_read_int(CPL_FPS_TXT, CPL_FPS);
-        g_set_val[SR_AUDIO] = set_read_int(CPL_DRA300_MS_TXT, CPL_DRA300_MS);
-        g_set_val[SR_MIRROR] = file_exists(CPL_MIRROR_ON);
-        g_set_val[SR_DRIVE] = set_read_int(CPL_DRIVE_TXT, 0) == 1;
-        g_set_val[SR_GAIN] = cicplay_media_boost_file();
-    }
-    g_set_val[SR_AUTO] = !ao_is_off();
-    g_set_val[SR_LOGS] = g_logs != 0;
-}
-/* A row's value as text: a number (fps, "300 ms", "+6 dB") or a word. */
-static unsigned set_value(char* b, unsigned n, unsigned cap, int row, int v) {
-    if (row == SR_GAIN && v) {
-        n = put_cap(b, n, cap, "+");
-        if (n + 12 < cap) n = put_int(b, n, v);
-        return put_cap(b, n, cap, " dB");
-    }
-    if (row == SR_FPS || row == SR_AUDIO) {
-        if (n + 12 < cap) n = put_int(b, n, v);
-        return row == SR_AUDIO ? put_cap(b, n, cap, " ms") : n;
-    }
-    if (row == SR_DRIVE) return cpl_set_put(b, n, cap, v ? CPL_S_RIGHT : CPL_S_LEFT, g_lang);
-    return cpl_set_put(b, n, cap, v ? CPL_S_ON : CPL_S_OFF, g_lang);
-}
-/* Why auto-open does not run though it is on, or is off without being set to: after its value on page 600. */
+/* Why auto-open does not run though it is on, or is off without being set to: after its name. */
 static unsigned set_auto_why(char* b, unsigned n, unsigned cap) {
     int s = g_ao_state;
     int w = s == AO_CRASH ? CPL_S_CRASH : s == AO_NOHMI ? CPL_S_NO_HMI : s == AO_NOLIB ? CPL_S_NO_USB : s == AO_PAUSED ? CPL_S_PAUSE : -1;
@@ -4190,156 +4145,147 @@ static unsigned set_auto_why(char* b, unsigned n, unsigned cap) {
     n = cpl_set_put(b, n, cap, w, g_lang);
     return put_cap(b, n, cap, ")");
 }
-/* Page 600 and the choices page of row (-1: none). */
-static void set_send(void* app, int row) {
+static unsigned set_gain_put(char* b, unsigned n, unsigned cap, int db) {
+    if (!db) return cpl_set_put(b, n, cap, CPL_S_OFF, g_lang);
+    n = put_cap(b, n, cap, "+");
+    if (n + 12 < cap) n = put_int(b, n, db);
+    return put_cap(b, n, cap, " dB");
+}
+static void set_send(void* app) {
     char b[200];
-    for (int r = 0; r < SET_ROWS; ++r) {
-        unsigned n = cpl_set_put(b, 0, sizeof b, kSetWord[r], g_lang);
-        n = put_cap(b, n, sizeof b, r <= SR_DRIVE ? "*: " : ": ");
-        n = set_value(b, n, sizeof b, r, g_set_val[r]);
-        if (r == SR_AUTO) n = set_auto_why(b, n, sizeof b);
-        b[n] = 0;
-        ui(app, r == SR_GAIN ? SET_M_GROW : SET_M_ROW + r, b);
-    }
-    int note = g_set_note;
-    b[cpl_set_put(b, 0, sizeof b, note == 1 ? CPL_S_SAVED : note == 2 ? CPL_S_NOT_SAVED
-                              : note == 3 ? CPL_S_SAVED_NOW : CPL_S_NOTE, g_lang)] = 0;
-    ui(app, SET_M_NOTE, b);
     b[cpl_word_put(b, 0, sizeof b, CPL_W_BTN_SETTINGS, g_lang)] = 0;
     ui(app, SET_M_TITLE, b);
-    if (row < 0 || row >= SET_ROWS) return;
-    b[cpl_set_put(b, 0, sizeof b, kSetWord[row], g_lang)] = 0;
-    int title = row == SR_FPS ? SET_M_FPS : row == SR_AUDIO ? SET_M_AUD : row == SR_GAIN ? SET_M_GAIN : SET_M_TGL + 3 * (row - SR_MIRROR);
-    ui(app, title, b);
-    int count = row == SR_FPS ? SET_FPS_N : row == SR_AUDIO ? SET_AUD_N : row == SR_GAIN ? SET_GAIN_N : 2;
-    for (int i = 0; i < count; ++i) {
-        /* choice 0 of the two-choice page: On (Left for the steering wheel), choice 1: Off (Right) */
-        int v = row == SR_FPS ? kSetFps[i] : row == SR_AUDIO ? kSetAudMs[i] : row == SR_GAIN ? 3 * i : row == SR_DRIVE ? i : !i;
-        unsigned n = 0;
-        if (v == g_set_val[row]) n = put_cap(b, n, sizeof b, g_wide ? "\xe2\x80\xa2 " : "* ");   /* U+2022 bullet */
-        b[set_value(b, n, sizeof b, row, v)] = 0;
-        ui(app, title + 1 + i, b);
+    unsigned n = cpl_set_put(b, 0, sizeof b, CPL_S_GAIN, g_lang);
+    b[n] = 0;
+    ui(app, SET_M_GAIN_TITLE, b);
+    int gain = g_set_gain;
+    n = put_cap(b, n, sizeof b, ": ");
+    b[set_gain_put(b, n, sizeof b, gain)] = 0;
+    ui(app, SET_M_GAIN, b);
+    for (int i = 0; i < SET_GAIN_N; ++i) {
+        n = set_tick(app, SET_T_GAIN_N + i, gain == 3 * i, b, sizeof b);
+        b[set_gain_put(b, n, sizeof b, 3 * i)] = 0;
+        ui(app, SET_M_GAIN_N + i, b);
     }
+    n = set_tick(app, SET_T_LOGS, g_logs, b, sizeof b);
+    b[cpl_set_put(b, n, sizeof b, CPL_S_LOGS, g_lang)] = 0;
+    ui(app, SET_M_LOGS, b);
+    n = set_tick(app, SET_T_AUTO, g_set_auto, b, sizeof b);
+    n = cpl_set_put(b, n, sizeof b, CPL_S_AUTO, g_lang);
+    b[set_auto_why(b, n, sizeof b)] = 0;
+    ui(app, SET_M_AUTO, b);
+    b[g_set_failed ? cpl_set_put(b, 0, sizeof b, CPL_S_NOT_SAVED, g_lang) : put_cap(b, 0, sizeof b, " ")] = 0;
+    ui(app, SET_M_NOTE, b);
 }
-/* Called after every change, by the HMI thread, set_writer and the auto-open thread: the one that sees another's change
- * come in meanwhile sends again, so the page never keeps an older text. */
+/* Called after every change, by the HMI thread, the auto-open thread and gain_writer: the one that sees another's
+ * change come in meanwhile sends again, so the pages never keep an older state. */
 static volatile unsigned g_set_gen = 0;
-static void set_show(void* app, int row) {
+static void set_show(void* app) {
     if (!app) return;
     unsigned gen;
     ++g_set_gen;
-    do { gen = g_set_gen; set_send(app, row); } while (gen != g_set_gen);
-}
-/* tmp + rename, so a file is either the old one or the new one, never half written. 1 ok. */
-static int set_write_file(const char* path, const char* text) {
-    static const char kTmp[] = CPL_DIR "/settings.tmp";
-    int f = open(kTmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (f < 0) return 0;
-    unsigned n = 0; while (text[n]) ++n;
-    int ok = write(f, text, n) == (int)n && fsync(f) == 0;
-    if (close(f) != 0) ok = 0;
-    if (ok && rename(kTmp, path) == 0) return 1;
-    unlink(kTmp);
-    return 0;
-}
-static int set_write(int row, int v) {
-    if (row == SR_MIRROR) return v ? set_write_file(CPL_MIRROR_ON, "1\n") : unlink(CPL_MIRROR_ON) == 0 || errno == ENOENT;
-    char t[16]; unsigned n = put_int(t, 0, v); t[n++] = '\n'; t[n] = 0;
-    return set_write_file(kSetFile[row], t);
-}
-static void* set_writer(void*) {
-    for (;;) {
-        int want[SET_ROWS];
-        pthread_mutex_lock(g_set_mtx);
-        unsigned d = g_set_dirty; g_set_dirty = 0;
-        for (int r = 0; r < SET_ROWS; ++r) want[r] = g_set_want[r];
-        if (!d) g_set_busy = 0;
-        pthread_mutex_unlock(g_set_mtx);
-        if (!d) return 0;
-        int note = d == 1u << SR_GAIN ? 3 : 1;
-        for (int r = 0; r < SET_ROWS; ++r) {
-            if (!(d & (1u << r))) continue;
-            int ok = set_write(r, want[r]);
-            char m[96]; unsigned k = put_str(m, 0, ok ? "settings: written " : "settings: NOT written ");
-            k = put_str(m, k, kSetFile[r]); m[k] = 0; clog_val(m, want[r]);
-            if (!ok) g_set_val[r] = r == SR_GAIN ? cicplay_media_boost_file() : r == SR_MIRROR ? file_exists(CPL_MIRROR_ON) : r == SR_DRIVE ? set_read_int(CPL_DRIVE_TXT, 0) == 1
-                                                   : set_read_int(kSetFile[r], r == SR_FPS ? CPL_FPS : CPL_DRA300_MS);
-            if (!ok) note = 2;
-            if (r == SR_GAIN) cicplay_media_boost(g_set_val[r]);   /* again: a display started meanwhile read the old file */
-        }
-        g_set_note = note;
-        set_show(g_app, g_set_row);
-    }
-}
-static void set_queue(int row, int v) {
-    int start = 0;
-    if (!g_set_mtx_ready) { g_set_note = 2; return; }
-    pthread_mutex_lock(g_set_mtx);
-    g_set_want[row] = v; g_set_dirty |= 1u << row;
-    if (!g_set_busy) g_set_busy = start = 1;
-    pthread_mutex_unlock(g_set_mtx);
-    if (start && spawn(&set_writer) != 0) {
-        pthread_mutex_lock(g_set_mtx); g_set_busy = 0; g_set_dirty = 0; pthread_mutex_unlock(g_set_mtx);
-        clog("settings: no writer thread");
-        g_set_note = 2;
-    }
+    do { gen = g_set_gen; set_send(app); } while (gen != g_set_gen);
 }
 /* Auto-open thread: its state changed, perhaps on its own (paused after failed starts). */
 static void set_auto_changed() {
     if (!g_set_shown) return;
-    g_set_val[SR_AUTO] = !ao_is_off();
-    set_show(g_app, g_set_row);
+    g_set_auto = !ao_is_off();
+    set_show(g_app);
 }
-/* A choice was made: page 600, already with the new value. */
-static void set_back(void* app, int row) {
-    set_show(app, row);
-    host_trigger(app, SET_EV_PAGE);
+/* The page opens: what the files say now, should something else have changed them (CPPlugin.so does it for logging). */
+static void set_read() {
+    g_logs = file_exists(CPL_LOGS_ON);
+    int off = file_exists(CPL_AUTO_OFF);
+    if (off == g_ao_off) return;
+    g_ao_off = off;
+    if (g_ao_state != AO_CRASH && g_ao_state != AO_PAUSED) g_ao_state = off ? AO_OFF : AO_WAIT;
+}
+/* tmp + rename, so the file is either the old one or the new one, never half written. 1 ok. */
+static int gain_write(int db) {
+    static const char kTmp[] = CPL_DIR "/settings.tmp";
+    char t[16]; unsigned n = put_int(t, 0, db); t[n++] = '\n';
+    int f = open(kTmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (f < 0) return 0;
+    int ok = write(f, t, n) == (int)n && fsync(f) == 0;
+    if (close(f) != 0) ok = 0;
+    if (ok && rename(kTmp, CPL_MEDIA_GAIN_TXT) == 0) return 1;
+    unlink(kTmp);
+    return 0;
+}
+/* The boost could not be saved: back to the one in the file, which is also what the next Connect uses. */
+static void gain_failed() {
+    g_set_gain = cicplay_media_boost_file();
+    g_set_failed = 1;
+    cicplay_media_boost(g_set_gain);
+}
+static void* gain_writer(void*) {
+    for (;;) {
+        pthread_mutex_lock(g_set_mtx);
+        int db = g_gain_want; g_gain_want = -1;
+        if (db < 0) g_gain_busy = 0;
+        pthread_mutex_unlock(g_set_mtx);
+        if (db < 0) return 0;
+        int ok = gain_write(db);
+        clog_val(ok ? "settings: written, volume boost dB" : "settings: NOT written, volume boost dB", db);
+        pthread_mutex_lock(g_set_mtx);
+        int newer = g_gain_want >= 0;
+        pthread_mutex_unlock(g_set_mtx);
+        if (newer) continue;                /* a later choice: only its result counts */
+        if (ok) { g_set_gain = db; cicplay_media_boost(db); }   /* again: a session started meanwhile read the old file */
+        else gain_failed();
+        set_show(g_app);
+    }
+}
+static void gain_set(int db) {
+    int start = 0, queued = g_set_mtx_ready;
+    g_set_gain = db; g_set_failed = 0;
+    cicplay_media_boost(db);
+    if (queued) {
+        pthread_mutex_lock(g_set_mtx);
+        g_gain_want = db;
+        if (!g_gain_busy) g_gain_busy = start = 1;
+        pthread_mutex_unlock(g_set_mtx);
+    }
+    if (start && spawn(&gain_writer) != 0) {
+        pthread_mutex_lock(g_set_mtx); g_gain_busy = 0; g_gain_want = -1; pthread_mutex_unlock(g_set_mtx);
+        queued = 0;
+    }
+    if (!queued) { clog("settings: volume boost NOT written, no thread for it"); gain_failed(); }
 }
 /* CPPlugin.so's onSetting: i = action - 520. Returns 1 when CPPlugin.so is to switch logging (its file and flag). */
 static int set_action(void* app, int i) {
     if (i == 0) {
-        set_load();
-        g_set_note = 0; g_set_row = -1; g_set_shown = 1;
-        set_show(app, -1);
+        set_read();
+        int busy = 0;
+        if (g_set_mtx_ready) { pthread_mutex_lock(g_set_mtx); busy = g_gain_busy; pthread_mutex_unlock(g_set_mtx); }
+        if (!busy) g_set_gain = cicplay_media_boost_file();   /* else the file is older than g_set_gain */
+        g_set_auto = !ao_is_off(); g_set_failed = 0; g_set_shown = 1;
+        set_show(app);
         host_trigger(app, SET_EV_PAGE);
         return 0;
     }
-    if (!g_set_shown) return 0;   /* a choice from a page CPPlugin's 520 never filled in */
-    if (i <= SR_GAIN || i == SET_A_GAIN) {
-        int row = i == SET_A_GAIN ? (int)SR_GAIN : i - 1;
-        g_set_row = row;
-        set_show(app, row);
-        host_trigger(app, SET_EV_ROW + row);
+    if (!g_set_shown) return 0;   /* a row or choice of a page CPPlugin's 520 never filled in */
+    if (i == 1) return 1;         /* then hmi_on_logs */
+    if (i == 3) { host_trigger(app, SET_EV_GAIN); return 0; }
+    if (i > 3) {
+        int db = 3 * (i - 4);
+        if (db != g_set_gain) { clog_val("settings: volume boost dB", db); gain_set(db); }
+        else g_set_failed = 0;
+        set_show(app);
+        host_trigger(app, SET_EV_PAGE);
         return 0;
     }
-    int k = i - 1 - SR_GAIN, row, v;
-    if (i > SET_A_GAIN) { row = SR_GAIN; v = 3 * (i - SET_A_GAIN - 1); }
-    else if (k < SET_FPS_N) { row = SR_FPS; v = kSetFps[k]; }
-    else if ((k -= SET_FPS_N) < SET_AUD_N) { row = SR_AUDIO; v = kSetAudMs[k]; }
-    else {
-        k -= SET_AUD_N; row = SR_MIRROR + k / 2;
-        v = row == SR_DRIVE ? k % 2 : !(k % 2);
-    }
-    if (row == SR_LOGS && g_logs != v) { clog_val("settings: logging", v); return 1; }   /* then hmi_on_logs */
-    if (v != g_set_val[row]) {
-        clog_val(row == SR_FPS ? "settings: max fps" : row == SR_AUDIO ? "settings: audio buffer ms"
-                 : row == SR_MIRROR ? "settings: mirroring" : row == SR_AUTO ? "settings: auto-open" : row == SR_GAIN ? "settings: volume boost dB" : "settings: RHD", v);
-        g_set_val[row] = v; g_set_note = 0;
-        if (row == SR_AUTO) { if (!ao_set(v)) g_set_note = 2; }
-        else {
-            if (row == SR_GAIN) cicplay_media_boost(v);
-            set_queue(row, v);
-        }
-    }
-    set_back(app, row);
+    g_set_failed = !ao_set(!g_set_auto);
+    if (g_set_failed) clog("settings: auto-open NOT written");
+    g_set_auto = !ao_is_off();
+    set_show(app);
     return 0;
 }
 /* CPPlugin.so tried to switch logging (set_action returned 1); on: how it is now. */
 static void hmi_on_logs(void* app, int on) {
-    g_set_note = on == g_logs ? 2 : 0;
+    g_set_failed = on == g_logs;
     g_logs = on;
-    g_set_val[SR_LOGS] = on != 0;
-    set_back(app, SR_LOGS);
+    set_show(app);
 }
 static void hmi_on_page_open(void* app) {
     status_resend(app);
@@ -4423,13 +4369,12 @@ extern "C" const cpl_hmi_ops* cicplay_hmi_bind(const cpl_hmi_host* host) {
 /* The CIC's mmi.language number. On a change the settings pages and the newest status line go out again. */
 extern "C" void cicplay_hmi_lang(int cic_lang) {
     int lang = cpl_lang_from_cic(cic_lang);
-    g_wide = 1;   /* a CPPlugin.so that tells the language sends UTF-16, or spells the text with what it can show */
     if (lang == g_lang) return;
     g_lang = lang;
     clog_val("texts: page language (0 en, 1 de, 2 fr, 3 it, 4 es, 5 nl, 6 pt, 7 pl)", lang);
     void* app = g_app;
     if (!app) return;
-    if (g_set_shown) set_show(app, g_set_row);
+    if (g_set_shown) set_show(app);
     status_resend(app);
 }
 
@@ -4440,7 +4385,7 @@ extern "C" void cicplay_hmi_status(void* app, const char* en) {
     else status_remember(en);
 }
 
-/* The Settings button and its pages (CPPlugin.so's onSetting, HMI thread): i = action id - 520, from 28 on 585 +. Returns 1 when
+/* The Settings button and its pages (CPPlugin.so's onSetting, HMI thread): i = action id - 520. Returns 1 when
  * CPPlugin.so is to switch logging on or off itself (it owns logs.on and its own flag). */
 extern "C" int cicplay_hmi_settings(void* app, int i) {
     return app && i >= 0 && i < SET_ACTIONS ? set_action(app, i) : 0;
