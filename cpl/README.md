@@ -95,35 +95,33 @@ If `CHmiApplicationManager` cannot be resolved at runtime, `menu` and any `cic_h
 ## Settings on the CIC (Settings button)
 
 The CarPlay page has three buttons, Connect, Disconnect and **Settings**, then a blank line and the status line
-("Waiting" while there is nothing else to say). Settings opens a page with one row per setting and its current value;
-pushing a row opens that setting's choices with the current one marked (•), and pushing a choice picks it and goes back
-to the list, which shows the new value. Back goes up one page:
+("Waiting" while there is nothing else to say). Settings opens a page with two rows, each with BMW's own checkbox:
+pushing a row switches it on or off, and the page stays open. Back goes to the CarPlay page:
 
-| Row | Choices | File in `/mnt/hbdebug/cpl` | Takes effect |
-| --- | --- | --- | --- |
-| Max FPS | 10, 15, 20, 25, 30, 45, 60 | `maxfps.txt` | next Connect |
-| Audio buffer | 200, 300, 400, 500, 700, 1000 ms | `dra300_ms.txt` | next Connect |
-| Screen mirroring | On / Off | `mirror.on` | next Connect |
-| Steering wheel | Left / Right | `drive.txt` | next Connect |
-| Auto-open | On / Off | `autostart.off` | at once |
-| Logging | On / Off | `logs.on` | at once |
+| Row | File in `/mnt/hbdebug/cpl` | Takes effect |
+| --- | --- | --- |
+| Logging | `logs.on` (on) | `plugin.log` at once, the session's logs (`cicplay.log` and the rest) from the next Connect |
+| Auto-open | `autostart.off` (off) | at once |
 
-The four files are written by a thread of their own (temporary file, then rename), never by the HMI thread; the line
-under the list shows "Saved, from the next Connect" or "Not saved" when that is done. If auto-open cannot run, its row
-says why: "Auto-open: Off (crash)", "(noHMI)", "(noUSB)" or "(pause)". A stick installed later still sets these files
-from its `CPLSET/`: `dra300_ms.txt` and the files its `switches.list` names (`maxfps.txt`, `autostart.off`, `mirror.on`)
-as the stick has them, removed when it has none; `drive.txt` and `logs.on` only when the stick has them. The pages are
-plain RHMI states with buttons and labels, like the main page, opened with their actionEvent. Each page's title is its
-hmiState's `textModel` (BMW's RHMI attribute for a state's title, so it can be translated), with the English title in
-`text`; the texts come from libcicplay.so, which the Settings button loads as Connect does.
+The tick is how the setting really is: if its file cannot be written or removed, the setting and its tick stay as they
+were and the line under the rows says "Not saved". If auto-open cannot run, its row says why: "Auto-open (crash)",
+"(noHMI)", "(noUSB)" or "(pause)"; after a crash and while paused its tick is off. Everything else is set from the
+stick's `CPLSET/`. A stick installed later also sets these two: `autostart.off` as the stick has it, `logs.on` only when
+the stick has it.
+
+The page is a plain RHMI state. Its rows are `checkbox` components: `model` is a `raBoolModel` (the tick, sent with
+`PluginApp::updateModel(unsigned, bool)`), `textModel` the text. HmiMain does not move the tick when a row is pushed, it
+only shows the model. The page's title is its hmiState's `textModel`, so it can be translated, with the English title in
+`text`. The texts and ticks come from libcicplay.so, which the Settings button loads as Connect does; should HmiMain lack
+that `updateModel`, a row that is on has a `*` before its name.
 
 ## Languages
 
-The CarPlay page follows the language set on the CIC: the button labels, the settings pages with their titles and the
+The CarPlay page follows the language set on the CIC: the button labels, the settings page with its title and the
 status line are shown in English, German, French, Italian, Spanish, Dutch, Portuguese or Polish (any other language:
 English). CPPlugin.so reads the CIC's RHMI data model `mmi.language` the same way it reads `vehicle.location`, so no
 HmiMain addresses are involved and every supported build gets it; a language change shows up while the page is open. It
-asks for the value when the page opens, on Connect and on the settings buttons, until the CIC has sent it once. Texts go
+asks for the value when the page opens, on Connect and on Settings and its rows, until the CIC has sent it once. Texts go
 to the CIC as UTF-16, so accents and Polish letters come out right (should HmiMain lack the functions for that, as
 Latin-1, with the Polish letters written without their accents).
 

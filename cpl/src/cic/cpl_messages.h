@@ -37,21 +37,11 @@
 /* ---- Status line while there is nothing else to say ---- */
 #define CPL_MSG_IDLE "Waiting"
 
-/* ---- Settings pages (the Settings button): the settings, their values and the notes ---- */
-#define CPL_MSG_S_FPS "Max FPS"
-#define CPL_MSG_S_AUDIO "Audio buffer"
-#define CPL_MSG_S_MIRROR "Screen mirroring"
-#define CPL_MSG_S_AUTO "Auto-open"
-#define CPL_MSG_S_DRIVE "Steering wheel"
+/* ---- Settings page (the Settings button): its rows and the note under them ---- */
 #define CPL_MSG_S_LOGS "Logging"
-#define CPL_MSG_S_ON "On"
-#define CPL_MSG_S_OFF "Off"
-#define CPL_MSG_S_LEFT "Left"
-#define CPL_MSG_S_RIGHT "Right"
-#define CPL_MSG_S_NOTE "FPS, audio buffer, mirroring, steering wheel: from the next Connect"
-#define CPL_MSG_S_SAVED "Saved, from the next Connect"
+#define CPL_MSG_S_AUTO "Auto-open"
 #define CPL_MSG_S_NOT_SAVED "Not saved"
-/* Why auto-open does not run, after its On/Off: "Auto-open: Off (crash)" */
+/* Why auto-open does not run, after its name: "Auto-open (crash)" */
 #define CPL_MSG_AUTO_CRASH "crash" /* crashed during an auto start */
 #define CPL_MSG_AUTO_NO_HMI "noHMI" /* HmiMain not supported */
 #define CPL_MSG_AUTO_NO_USB "noUSB" /* no USB watch */

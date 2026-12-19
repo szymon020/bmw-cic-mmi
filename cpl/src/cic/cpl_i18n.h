@@ -162,37 +162,21 @@ static const struct cpl_tr kCplTr[] = {
     {CPL_MSG_RESULT_NO_AIRPLAY_USB, "iPhone hat sich nicht verbunden (USB)|L'iPhone ne s'est pas connecté (USB)|L'iPhone non si è collegato (USB)|El iPhone no se ha conectado (USB)|iPhone maakte geen verbinding (USB)|O iPhone não se ligou (USB)|iPhone nie nawiązał połączenia (USB)"},
 };
 
-/* Group 3, only in libcicplay.so: the settings pages (the Settings button). Laid out like group 1: a line per
+/* Group 3, only in libcicplay.so: the settings page (the Settings button). Laid out like group 1: a line per
  * language (en de fr it es nl pt pl), CPL_S_WORDS words on each, in CPL_S_* order, separated by '|'. */
 enum {
-    CPL_S_FPS, CPL_S_AUDIO, CPL_S_MIRROR, CPL_S_AUTO, CPL_S_DRIVE, CPL_S_LOGS, CPL_S_ON, CPL_S_OFF, CPL_S_LEFT,
-    CPL_S_RIGHT, CPL_S_NOTE, CPL_S_SAVED, CPL_S_NOT_SAVED, CPL_S_CRASH, CPL_S_NO_HMI, CPL_S_NO_USB, CPL_S_PAUSE, CPL_S_WORDS
+    CPL_S_LOGS, CPL_S_AUTO, CPL_S_NOT_SAVED, CPL_S_CRASH, CPL_S_NO_HMI, CPL_S_NO_USB, CPL_S_PAUSE, CPL_S_WORDS
 };
 static const char kCplSetWords[] =
-    CPL_MSG_S_FPS "|" CPL_MSG_S_AUDIO "|" CPL_MSG_S_MIRROR "|" CPL_MSG_S_AUTO "|" CPL_MSG_S_DRIVE "|" CPL_MSG_S_LOGS "|"
-    CPL_MSG_S_ON "|" CPL_MSG_S_OFF "|" CPL_MSG_S_LEFT "|" CPL_MSG_S_RIGHT "|" CPL_MSG_S_NOTE "|" CPL_MSG_S_SAVED "|"
-    CPL_MSG_S_NOT_SAVED "|" CPL_MSG_AUTO_CRASH "|" CPL_MSG_AUTO_NO_HMI "|" CPL_MSG_AUTO_NO_USB "|" CPL_MSG_AUTO_PAUSE "\n"   /* en */
-    "Max. FPS|Audiopuffer|Bildschirmsynchronisierung|Autostart|Lenkrad|Protokolle|Ein|Aus|Links|Rechts|"
-    "FPS, Audiopuffer, Synchronisierung, Lenkrad: ab dem nächsten Verbinden|Gespeichert, ab dem nächsten Verbinden|"
-    "Nicht gespeichert|Absturz|HMI fehlt|USB fehlt|Pause\n"   /* de */
-    "FPS max.|Tampon audio|Recopie de l'écran|Ouverture auto|Volant|Journaux|Activé|Désactivé|À gauche|À droite|"
-    "FPS, tampon audio, recopie, volant : à la prochaine connexion|Enregistré, à la prochaine connexion|"
-    "Non enregistré|plantage|HMI absent|USB absent|pause\n"   /* fr */
-    "FPS max|Buffer audio|Duplica schermo|Avvio automatico|Volante|Registri|Attivo|Disattivo|A sinistra|A destra|"
-    "FPS, buffer audio, duplicazione, volante: dal prossimo collegamento|Salvato, dal prossimo collegamento|"
-    "Non salvato|errore|HMI assente|USB assente|pausa\n"   /* it */
-    "FPS máx.|Búfer de audio|Duplicar pantalla|Autoinicio|Volante|Registros|Activado|Desactivado|A la izquierda|"
-    "A la derecha|FPS, búfer de audio, duplicación, volante: desde la próxima conexión|"
-    "Guardado, desde la próxima conexión|No guardado|bloqueo|HMI ausente|USB ausente|pausa\n"   /* es */
-    "Max. FPS|Audiobuffer|Schermsynchronisatie|Auto-openen|Stuur|Logbestanden|Aan|Uit|Links|Rechts|"
-    "FPS, audiobuffer, synchronisatie, stuur: vanaf de volgende verbinding|Opgeslagen, vanaf de volgende verbinding|"
-    "Niet opgeslagen|crash|HMI ontbreekt|USB ontbreekt|pauze\n"   /* nl */
-    "FPS máx.|Buffer de áudio|Duplicação do ecrã|Início auto|Volante|Registos|Ligado|Desligado|À esquerda|À direita|"
-    "FPS, buffer de áudio, duplicação, volante: na próxima ligação|Guardado, na próxima ligação|"
-    "Não guardado|falha|HMI ausente|USB ausente|pausa\n"   /* pt */
-    "Maks. FPS|Bufor dźwięku|Dublowanie ekranu|Autostart|Kierownica|Logi|Włączone|Wyłączone|Po lewej|Po prawej|"
-    "FPS, bufor dźwięku, dublowanie, kierownica: od następnego połączenia|Zapisano, od następnego połączenia|"
-    "Nie zapisano|awaria|brak HMI|brak USB|pauza\n";   /* pl */
+    CPL_MSG_S_LOGS "|" CPL_MSG_S_AUTO "|" CPL_MSG_S_NOT_SAVED "|"
+    CPL_MSG_AUTO_CRASH "|" CPL_MSG_AUTO_NO_HMI "|" CPL_MSG_AUTO_NO_USB "|" CPL_MSG_AUTO_PAUSE "\n"   /* en */
+    "Protokolle|Autostart|Nicht gespeichert|Absturz|HMI fehlt|USB fehlt|Pause\n"   /* de */
+    "Journaux|Ouverture auto|Non enregistré|plantage|HMI absent|USB absent|pause\n"   /* fr */
+    "Registri|Avvio automatico|Non salvato|errore|HMI assente|USB assente|pausa\n"   /* it */
+    "Registros|Autoinicio|No guardado|bloqueo|HMI ausente|USB ausente|pausa\n"   /* es */
+    "Logbestanden|Auto-openen|Niet opgeslagen|crash|HMI ontbreekt|USB ontbreekt|pauze\n"   /* nl */
+    "Registos|Início auto|Não guardado|falha|HMI ausente|USB ausente|pausa\n"   /* pt */
+    "Logi|Autostart|Nie zapisano|awaria|brak HMI|brak USB|pauza\n";   /* pl */
 
 /* Appends settings word (CPL_S_*) in lang to out (at most cap - 1 bytes in all); returns the new length. */
 static unsigned cpl_set_put(char *out, unsigned len, unsigned cap, int word, int lang) {
