@@ -59,7 +59,8 @@ struct rtl8821c_dev {
     uint8_t h2c_seq;      /* mailbox commands sent: the next box */
     uint16_t h2c_pkt_seq; /* 32-byte H2C packets sent */
     unsigned io_errors;   /* register transfers that failed */
-    uint8_t rx_agg_enable; /* 0 = single MPDU/URB (safest <= 16 KB) */
+    int efuse_from_file;  /* the EFUSE came from the kept copy, checked against the chip */
+    uint8_t rx_agg_enable; /* 1 (rtl8821c_boot) = several packets per bulk IN (size 3, mac_init); 0 = one per transfer */
     const char *failed;   /* the init step that failed, or NULL */
     int ap_running;
     uint8_t channel;
@@ -149,14 +150,29 @@ void rtl8821c_fill_tx_desc(const struct rtl8821c_tx_meta *m, uint16_t frame_len,
                            uint8_t desc[RTL8821C_TX_DESC_SZ]);
 int rtl8821c_parse_rx_desc(const uint8_t *buf, size_t len, struct rtl8821c_rx_info *info,
                            size_t *payload_off, size_t *next_off);
+/* The most of a packet a bulk IN transfer can leave for the next one: a received packet is at most RX_PKT_LIMIT's
+ * 4 KB with its descriptor, PHY status and shift. */
+#define RTL8821C_RX_KEEP_MAX 8192u
+/* After the packets of a bulk IN transfer (buf, len bytes) were taken up to off: how many bytes from off on are the
+ * start of a packet the transfer cut off, to be put before the next transfer's bytes; 0 to drop them. Only a transfer
+ * as long as was asked for (full) can end inside a packet: the chip sends the rest in the next transfer. A full
+ * transfer (16 KB, a multiple of 8) never ends inside a packet's padding: packets start 8-aligned. */
+size_t rtl8821c_rx_cut(const uint8_t *buf, size_t len, size_t off, int full);
 /* A C2H packet (RX descriptor's C2H bit; c2h at the payload offset): 1 and *out if it is a TX report, else 0. */
 int rtl8821c_parse_tx_report(const uint8_t *c2h, size_t len, struct rtl8821c_tx_report *out);
 /* Counts a C2H packet's TX report in d->tx_stats (other C2H packets are ignored). */
 void rtl8821c_handle_c2h(struct rtl8821c_dev *d, const uint8_t *c2h, size_t len);
 
 /* ---- Lifecycle & AP control ---- */
+/* Power-on, EFUSE and the WLAN MCU's firmware (fw_dir/rtw8821c_fw.bin). After it the chip's power sequence is done and
+ * its EFUSE no longer used: Bluetooth's firmware may load beside the rest. efuse_file: where a copy of the EFUSE's map
+ * is kept, so that the next start reads only a few bytes of it (NULL: read whole, no copy). */
+int rtl8821c_boot(struct rtl8821c_dev *d, struct rtl_usb *usb, const uint8_t *fw, size_t fw_len,
+                  const char *efuse_file);
+int rtl8821c_boot_dir(struct rtl8821c_dev *d, struct rtl_usb *usb, const char *fw_dir, const char *efuse_file);
+/* Then MAC, baseband, RF and coexistence. rtl8821c_init: both, without an EFUSE copy. */
+int rtl8821c_radio_init(struct rtl8821c_dev *d);
 int rtl8821c_init(struct rtl8821c_dev *d, struct rtl_usb *usb, const uint8_t *fw, size_t fw_len);
-int rtl8821c_init_dir(struct rtl8821c_dev *d, struct rtl_usb *usb, const char *fw_dir);
 void rtl8821c_deinit(struct rtl8821c_dev *d);
 
 int rtl8821c_start_ap(struct rtl8821c_dev *d, const uint8_t bssid[6], uint8_t channel,

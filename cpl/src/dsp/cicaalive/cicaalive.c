@@ -158,7 +158,7 @@ static uint64_t now_us(void)
  * records its CPU-time clock at startup (libdspipc's up to 3 channel threads — debug, command, stream — register on
  * their first callback). Slots whose thread has exited with a DSP session are freed and reused by the next session's
  * channel threads. Main loop counts iterations and sleeps. Active only when logging is enabled. */
-enum { TH_MAIN, TH_CLK, TH_LOGGER, TH_WRITER, TH_PROBE, TH_PROCS, TH_IPC0, TH_IPC1, TH_IPC2, TH_N };
+enum { TH_MAIN, TH_CLK, TH_LOGGER, TH_WRITER, TH_PROBE, TH_IPC0, TH_IPC1, TH_IPC2, TH_N };
 static struct {
     pthread_t tid[TH_N]; clockid_t id[TH_N]; volatile int set[TH_N]; uint64_t last[TH_N];
     uint64_t at_last, proc_last; unsigned turns, sleeps;
@@ -220,10 +220,10 @@ static void cpu_report(uint64_t now)
     if (g_cpu.at_last && now > g_cpu.at_last) {
         uint64_t pd = p >= g_cpu.proc_last ? p - g_cpu.proc_last : 0; unsigned pm;
         span = now - g_cpu.at_last; pm = (unsigned)(pd / span);   /* ns per us = per mille */
-        lg("PACE cpu %u ms: cicaalive %u ms (%u.%u %%) | thread ms: main %u, clk %u, logger %u, writer %u, probe %u, procs %u, ipc %u (%d threads) | main loop %u turns, %u sleeps",
+        lg("PACE cpu %u ms: cicaalive %u ms (%u.%u %%) | thread ms: main %u, clk %u, logger %u, writer %u, probe %u, ipc %u (%d threads) | main loop %u turns, %u sleeps",
            (unsigned)(span / 1000u), (unsigned)(pd / 1000000u), pm / 10u, pm % 10u,
            (unsigned)(t[TH_MAIN] / 1000000u), (unsigned)(t[TH_CLK] / 1000000u), (unsigned)(t[TH_LOGGER] / 1000000u),
-           (unsigned)(t[TH_WRITER] / 1000000u), (unsigned)(t[TH_PROBE] / 1000000u), (unsigned)(t[TH_PROCS] / 1000000u),
+           (unsigned)(t[TH_WRITER] / 1000000u), (unsigned)(t[TH_PROBE] / 1000000u),
            (unsigned)((t[TH_IPC0] + t[TH_IPC1] + t[TH_IPC2]) / 1000000u), nipc, g_cpu.turns, g_cpu.sleeps);
     }
     g_cpu.at_last = now; g_cpu.proc_last = p; g_cpu.turns = g_cpu.sleeps = 0;
@@ -1319,224 +1319,6 @@ static int send_header(const uint8_t *avcc, uint32_t n, unsigned w, unsigned h)
 
 #include "live.inc"
 
-/* ---------------- CIC process CPU monitor (procs=N) ----------------
- * When enabled via procs=N (e.g. procs=5), a priority-10 thread lists every process every N s:
- * opendir("/proc"), open("/proc/<pid>/as", O_RDONLY), devctl DCMD_PROC_INFO (utime + stime), process name once
- * (DCMD_PROC_MAPDEBUG_BASE), and close. Each listing emits a PROCS line with SH4 busy % from procnto's idle thread
- * (ClockId(1, 1)), the top PR_TOP processes by CPU in the span, and the watched processes. Every PR_TH_S seconds,
- * processes in k_pr_threads also log per-thread priority, state, and CPU (DCMD_PROC_TIDSTATUS) as "PROCS threads".
- * Read-only: never uses DCMD_PROC_STOP or queries open fds. Runs in its own thread so slow /proc walks cannot stall
- * video streaming. Note: on QNX 6.3, whether utime + stime includes exited threads can be checked by comparing the
- * process sum against SH4 busy. */
-#define PR_N      192       /* processes per listing (the CIC has ~100) */
-#define PR_TOP    12
-#define PR_NAME   24
-#define PR_TH_N   256       /* threads remembered for the thread lines */
-#define PR_TH_S   30u
-typedef struct { int pid; uint64_t ns; char name[PR_NAME]; } pr_ent;
-typedef struct { int tid, prio, state; uint64_t ns; } pr_thr;
-static unsigned g_procs_s;  /* procs=N: seconds between listings; 0 = off */
-static const char *const k_pr_watch[] = { "io-usb", "dev-dspipc", "devb-eide*", "io-fs*", "mme", "qdb", "CicHigh*",
-    "HmiMain", "cicaalive" };
-static const char *const k_pr_threads[] = { "io-usb", "dev-dspipc", "HmiMain" };
-static struct {
-    pr_ent prev[PR_N], cur[PR_N]; int nprev; int have, idle_ok; uint64_t at, idle;
-    struct { int pid, tid; uint64_t ns; } th[PR_TH_N]; int thn; uint64_t th_at; int th_have;
-    pr_thr tl[PR_TH_N];
-} g_pr;
-#ifdef __QNXNTO__
-#include <dirent.h>
-#include <devctl.h>
-#include <sys/procfs.h>
-static const char *pr_known(int pid)     /* the name from the last listing */
-{
-    int i;
-    for (i = 0; i < g_pr.nprev; i++) if (g_pr.prev[i].pid == pid) return g_pr.prev[i].name;
-    return 0;
-}
-static int pr_read(pr_ent *e, int max)   /* every process: pid, CPU ns, name; -1: no /proc */
-{
-    DIR *dp = opendir("/proc"); struct dirent *de; int n = 0;
-    if (!dp) return -1;
-    while ((de = readdir(dp)) != 0 && n < max) {
-        int pid = atoi(de->d_name), fd; char path[40]; procfs_info info; const char *nm;
-        if (pid <= 0) continue;
-        snprintf(path, sizeof path, "/proc/%d/as", pid);
-        if ((fd = open(path, O_RDONLY)) < 0) continue;
-        memset(&info, 0, sizeof info);
-        if (devctl(fd, DCMD_PROC_INFO, &info, sizeof info, 0) == EOK) {
-            e[n].pid = pid; e[n].ns = info.utime + info.stime;
-            if ((nm = pr_known(pid)) != 0) snprintf(e[n].name, PR_NAME, "%s", nm);
-            else if (pid == 1) snprintf(e[n].name, PR_NAME, "procnto");
-            else {
-                static union { procfs_debuginfo i; char room[sizeof(procfs_debuginfo) + 512]; } u;   /* this thread only */
-                const char *s;
-                memset(&u, 0, sizeof u);
-                if (devctl(fd, DCMD_PROC_MAPDEBUG_BASE, &u, sizeof u, 0) == EOK) {
-                    u.room[sizeof u - 1] = 0; s = strrchr(u.i.path, '/');
-                    snprintf(e[n].name, PR_NAME, "%s", s ? s + 1 : u.i.path);
-                } else snprintf(e[n].name, PR_NAME, "pid%d", pid);
-            }
-            n++;
-        }
-        close(fd);
-    }
-    closedir(dp);
-    return n;
-}
-static int pr_idle(uint64_t *ns)         /* procnto's idle thread's CPU ns; 0 = read */
-{
-    static int id = -2; int ok;
-    if (id == -2) id = ClockId(1, 1);
-    if (id == -1) return -1;
-    *ns = cpu_ns((clockid_t)id, &ok);
-    return ok ? 0 : -1;
-}
-static int pr_threads(int pid, pr_thr *t, int max)   /* each thread of pid: tid, priority, state, CPU ns */
-{
-    char path[40]; int fd, n = 0, tid = 1; procfs_status st;
-    snprintf(path, sizeof path, "/proc/%d/as", pid);
-    if ((fd = open(path, O_RDONLY)) < 0) return -1;
-    while (n < max) {
-        memset(&st, 0, sizeof st); st.tid = tid;
-        if (devctl(fd, DCMD_PROC_TIDSTATUS, &st, sizeof st, 0) != EOK || (int)st.tid < tid) break;   /* the next thread >= tid */
-        t[n].tid = (int)st.tid; t[n].prio = st.priority; t[n].state = st.state; t[n].ns = st.sutime; n++;
-        tid = (int)st.tid + 1;
-    }
-    close(fd);
-    return n;
-}
-#else
-/* host tests: the process table, the idle clock and the threads come from the test (weak: none -> no /proc) */
-extern int pr_test_read(pr_ent *e, int max) __attribute__((weak));
-extern int pr_test_idle(uint64_t *ns) __attribute__((weak));
-extern int pr_test_threads(int pid, pr_thr *t, int max) __attribute__((weak));
-static int pr_read(pr_ent *e, int max) { return pr_test_read ? pr_test_read(e, max) : -1; }
-static int pr_idle(uint64_t *ns) { return pr_test_idle ? pr_test_idle(ns) : -1; }
-static int pr_threads(int pid, pr_thr *t, int max) { return pr_test_threads ? pr_test_threads(pid, t, max) : -1; }
-#endif
-static int pr_match(const char *name, const char *w)    /* "x*": a prefix */
-{
-    size_t k = strlen(w);
-    return k && w[k - 1] == '*' ? !strncmp(name, w, k - 1) : !strcmp(name, w);
-}
-static int pr_put(char *b, int o, int sz, const pr_ent *e, int n, int i, uint64_t d, uint64_t span)
-{
-    int j, dup = 0; unsigned pm = (unsigned)((d / 1000u + span / 2000u) * 1000u / span);   /* per mille of the span */
-    for (j = 0; j < n && !dup; j++) dup = j != i && !strcmp(e[j].name, e[i].name);
-    if (o >= sz - 1) return o;
-    if (dup) o += snprintf(b + o, (size_t)(sz - o), " %s[%d] %u.%u,", e[i].name, e[i].pid, pm / 10u, pm % 10u);
-    else o += snprintf(b + o, (size_t)(sz - o), " %s %u.%u,", e[i].name, pm / 10u, pm % 10u);
-    return o < sz ? o : sz - 1;
-}
-static uint64_t pr_delta(const pr_ent *c, int *isnew)   /* CPU of c since the last listing (all of it if new) */
-{
-    int i;
-    for (i = 0; i < g_pr.nprev; i++)
-        if (g_pr.prev[i].pid == c->pid && !strcmp(g_pr.prev[i].name, c->name)) { *isnew = 0; return c->ns >= g_pr.prev[i].ns ? c->ns - g_pr.prev[i].ns : 0; }
-    *isnew = 1;
-    return c->ns;
-}
-static const char *pr_state(int s)       /* QNX 6.3 sys/states.h */
-{
-    static const char *const n[] = { "DEAD", "RUNNING", "READY", "STOPPED", "SEND", "RECEIVE", "REPLY", "STACK", "WAITTHREAD",
-        "WAITPAGE", "SIGSUSPEND", "SIGWAITINFO", "NANOSLEEP", "MUTEX", "CONDVAR", "JOIN", "INTR", "SEM", "WAITCTX", "NET_SEND",
-        "NET_REPLY" };
-    return s >= 0 && s < (int)(sizeof n / sizeof n[0]) ? n[s] : "?";
-}
-static void pr_thread_lines(const pr_ent *e, int n, uint64_t now)   /* the procs thread only: its buffers are static */
-{
-    static struct { int pid, tid; uint64_t ns; } nt[PR_TH_N]; static uint64_t d[PR_TH_N]; static int order[PR_TH_N]; static char b[1200];
-    int i, k, j, m, nn = 0, fresh = !g_pr.th_have; uint64_t span = now - g_pr.th_at;
-    for (i = 0; i < n; i++) {
-        int want = 0, cnt, o = 0, shown = 0;
-        for (k = 0; k < (int)(sizeof k_pr_threads / sizeof k_pr_threads[0]); k++) want |= pr_match(e[i].name, k_pr_threads[k]);
-        if (!want || (cnt = pr_threads(e[i].pid, g_pr.tl, PR_TH_N)) <= 0) continue;
-        for (k = 0; k < cnt; k++) {
-            d[k] = g_pr.tl[k].ns;             /* a thread not seen before: all of its time */
-            for (j = 0; j < g_pr.thn; j++)
-                if (g_pr.th[j].pid == e[i].pid && g_pr.th[j].tid == g_pr.tl[k].tid) { d[k] = g_pr.tl[k].ns >= g_pr.th[j].ns ? g_pr.tl[k].ns - g_pr.th[j].ns : 0; break; }
-            if (nn < PR_TH_N) { nt[nn].pid = e[i].pid; nt[nn].tid = g_pr.tl[k].tid; nt[nn].ns = g_pr.tl[k].ns; nn++; }
-            order[k] = k;
-        }
-        if (fresh || !span) continue;
-        for (k = 1; k < cnt; k++) { int x = order[k]; for (m = k; m > 0 && d[order[m - 1]] < d[x]; m--) order[m] = order[m - 1]; order[m] = x; }
-        b[0] = 0;
-        for (k = 0; k < cnt && shown < 16; k++) {
-            int t = order[k]; unsigned pm;
-            if (d[t] < span) break;           /* under 0.1 % of the span: only counted */
-            pm = (unsigned)((d[t] / 1000u + span / 2000u) * 1000u / span);
-            o += snprintf(b + o, sizeof b - (size_t)o, " %d/%d/%s %u.%u,", g_pr.tl[t].tid, g_pr.tl[t].prio, pr_state(g_pr.tl[t].state), pm / 10u, pm % 10u);
-            if (o >= (int)sizeof b - 1) { o = (int)sizeof b - 1; break; }
-            shown++;
-        }
-        if (o && b[o - 1] == ',') b[--o] = 0;
-        lg("PROCS threads %s[%d] %u ms: %d threads, %d at 0.1 %% or more (tid/priority/state CPU %%):%s", e[i].name, e[i].pid,
-           (unsigned)(span / 1000u), cnt, shown, o ? b : " none");
-    }
-    for (k = 0; k < nn; k++) { g_pr.th[k].pid = nt[k].pid; g_pr.th[k].tid = nt[k].tid; g_pr.th[k].ns = nt[k].ns; }
-    g_pr.thn = nn; g_pr.th_at = now; g_pr.th_have = 1;
-}
-static void procs_walk(uint64_t now)     /* the procs thread: one listing; the first only takes the base */
-{
-    static uint64_t d[PR_N]; static char b[1500];
-    pr_ent *e = g_pr.cur; int n = pr_read(e, PR_N), i, k, top[PR_TOP], ntop = 0, isnew, nnew = 0, o = 0, have_idle;
-    uint64_t idle = 0, span, sum = 0, pn = 0;
-    if (n < 0) { if (!g_pr.have) lg("procs.err.no_proc: /proc could not be read (errno %d): no PROCS lines", errno); g_pr.have = -1; return; }
-    have_idle = pr_idle(&idle) == 0;
-    span = g_pr.have > 0 && now > g_pr.at ? now - g_pr.at : 0;   /* us */
-    if (span) {
-        unsigned bpm = 0, ipm = 0, spm, ppm;
-        for (i = 0; i < n; i++) { d[i] = pr_delta(&e[i], &isnew); nnew += isnew; if (e[i].pid == 1) pn = d[i]; else sum += d[i]; }
-        for (i = 0; i < n; i++) {             /* the top PR_TOP by CPU, procnto apart */
-            if (e[i].pid == 1) continue;
-            if (ntop < PR_TOP) k = ntop++;
-            else if (d[i] > d[top[PR_TOP - 1]]) k = PR_TOP - 1;
-            else continue;
-            while (k > 0 && d[top[k - 1]] < d[i]) { top[k] = top[k - 1]; k--; }
-            top[k] = i;
-        }
-        spm = (unsigned)((sum / 1000u + span / 2000u) * 1000u / span); ppm = (unsigned)((pn / 1000u + span / 2000u) * 1000u / span);
-        if (have_idle && g_pr.idle_ok && idle >= g_pr.idle) { ipm = (unsigned)(((idle - g_pr.idle) / 1000u + span / 2000u) * 1000u / span); if (ipm > 1000u) ipm = 1000u; bpm = 1000u - ipm; }
-        o = snprintf(b, sizeof b, "PROCS %u ms: %d processes (%d new), SH4 busy ", (unsigned)(span / 1000u), n, nnew);
-        if (have_idle && g_pr.idle_ok) o += snprintf(b + o, sizeof b - (size_t)o, "%u.%u %% (idle %u.%u %%)", bpm / 10u, bpm % 10u, ipm / 10u, ipm % 10u);
-        else o += snprintf(b + o, sizeof b - (size_t)o, "n/a");
-        o += snprintf(b + o, sizeof b - (size_t)o, ", processes %u.%u %%, procnto %u.%u %% | top:", spm / 10u, spm % 10u, ppm / 10u, ppm % 10u);
-        for (k = 0; k < ntop; k++) o = pr_put(b, o, (int)sizeof b, e, n, top[k], d[top[k]], span);
-        if (o && b[o - 1] == ',') b[--o] = 0;
-        if (o < (int)sizeof b - 1) o += snprintf(b + o, sizeof b - (size_t)o, " | watched:");
-        if (o > (int)sizeof b - 1) o = (int)sizeof b - 1;
-        for (k = 0; k < (int)(sizeof k_pr_watch / sizeof k_pr_watch[0]); k++) {
-            int seen = 0, j, in_top;
-            for (i = 0; i < n; i++) {
-                if (!pr_match(e[i].name, k_pr_watch[k])) continue;
-                seen = 1; in_top = 0;
-                for (j = 0; j < ntop; j++) in_top |= top[j] == i;
-                if (!in_top) o = pr_put(b, o, (int)sizeof b, e, n, i, d[i], span);
-            }
-            if (!seen && o < (int)sizeof b - 1) o += snprintf(b + o, sizeof b - (size_t)o, " %s -,", k_pr_watch[k]);
-            if (o > (int)sizeof b - 1) o = (int)sizeof b - 1;
-        }
-        if (o && b[o - 1] == ',') b[--o] = 0;
-        lg("%s", b);
-    }
-    if (!g_pr.th_have || now - g_pr.th_at >= (uint64_t)PR_TH_S * 1000000u) pr_thread_lines(e, n, now);
-    memcpy(g_pr.prev, e, sizeof e[0] * (size_t)n); g_pr.nprev = n; g_pr.at = now; g_pr.idle = idle; g_pr.idle_ok = have_idle; g_pr.have = 1;
-}
-static void *procs_thread(void *u)
-{
-    uint64_t next; (void)u;
-    thr_mark(TH_PROCS);
-    procs_walk(now_us());
-    next = now_us() + (uint64_t)g_procs_s * 1000000u;
-    while (!g_lq_quit) {
-        uint64_t t = now_us();
-        if (t >= next) { procs_walk(t); next += (uint64_t)g_procs_s * 1000000u; if (next <= t) next = t + (uint64_t)g_procs_s * 1000000u; }
-        usleep(100000);
-    }
-    return 0;
-}
-
 /* Retired option keys accepted for backwards compatibility (logged as opt.retired and ignored).
  * Their behaviours are either always on (afmt=none, clkdbg=1, clkblk=1, nofresh=1) or belonged to
  * unused DM642 audio support (alead, ahold, duck). */
@@ -1567,7 +1349,6 @@ static int opt_take(const char *a, int apply, const char **why)
     else if (sscanf(a, "rtprio=%u", &v) == 1 && (!v || (v >= 11 && v <= 20))) { if (apply) g_rtprio = (int)v; }
     else if (sscanf(a, "vpics=%u", &v) == 1 && (!v || (v >= 2 && v <= 32))) { if (apply) g_vpics_arg = v; }
     else if (sscanf(a, "vflow=%u", &v) == 1 && (!v || (v >= 300 && v <= 950))) { if (apply) g_vflow_arg = v; }
-    else if (sscanf(a, "procs=%u", &v) == 1 && (!v || (v >= 2 && v <= 60))) { if (apply) g_procs_s = v; }   /* s, 0 = off */
     else if (!strcmp(a, "dbgburst=0")) { if (apply) g_burst_p = g_burst_d = 0; }
     else if (sscanf(a, "dbgburst=%u/%u", &v, &i) == 2 && v >= 10 && v <= 3600 && i >= 1 && i <= 30 && i < v) { if (apply) { g_burst_p = v; g_burst_d = i; } }
     else return OPT_REFUSED;   /* unknown or out of range, logged */
@@ -1578,7 +1359,7 @@ int main(int argc, char **argv)
 {
     const char *logp = argc > 2 && argv[2][0] ? argv[2] : 0; int rc;
     /* argv[3..]: "key=value" options in any order: vlead=N (0..2000), dbglvl=N, vlate=N,
-       rtprio=N, vflow=N, vpics=N, procs=N, dbgburst=P/D. Retired (k_retired) and unknown options are logged below. */
+       rtprio=N, vflow=N, vpics=N, dbgburst=P/D. Retired (k_retired) and unknown options are logged below. */
     { int i; const char *why; for (i = 3; i < argc; i++) (void)opt_take(argv[i], 1, &why); }
     clock_gettime(CLOCK_MONOTONIC, &g_t0);
     g_log = logp ? fopen(logp, "a") : 0;
@@ -1592,11 +1373,6 @@ int main(int argc, char **argv)
       pthread_create(&lt, 0, logger, 0);
       if (g_log && lwrc) lg("log writer thread not started (rc %d): every line waits for the HDD", lwrc); }
     if (g_log) { pthread_t pt; if (start_thread_prio(&pt, probe_thread, 10)) lg("PACE probe thread not started"); }
-    if (g_log && g_procs_s) {   /* only when logging is enabled */
-        pthread_t pt;
-        if (start_thread_prio(&pt, procs_thread, 10)) lg("procs.err.thread: the PROCS thread did not start: no PROCS lines");
-        else lg("PROCS every %u s at priority 10 (threads of io-usb, dev-dspipc, HmiMain every %u s): /proc, read only", g_procs_s, PR_TH_S);
-    }
     if (g_rtprio) {      /* after starting the logger thread (which keeps the inherited priority) */
         struct sched_param sp; int pol = 0, was = -1, prc;
         if (!pthread_getschedparam(pthread_self(), &pol, &sp)) was = sp.sched_priority;

@@ -1,3 +1,4 @@
+/* Modified for the CIC, not upstream libopus: the parts under OPUS_SH4_ASM (NOTICE, 6.). */
 /* Copyright (c) 2001-2011 Timothy B. Terriberry
 */
 /*
@@ -32,7 +33,7 @@
 #include "entcode.h"
 #include "arch.h"
 
-#if !defined(EC_CLZ)
+#if !defined(EC_CLZ) && !defined(OPUS_SH4_ASM) /* sh4/celt_sh4.S has it */
 /*This is a fallback for systems where we don't know how to access
    a BSR or CLZ instruction (see ecintrin.h).
   If you are optimizing Opus on a new platform and it has a native CLZ or

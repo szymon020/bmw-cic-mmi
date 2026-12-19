@@ -19,6 +19,11 @@
 #define CARKIT_SERVICE "com.apple.carkit.service"
 /* CarPlayController writes the carkit stream in pieces of at most this. */
 #define WRITE_PIECE 256
+/* Connections to lockdown until it answers, the longest wait between two (0.5 s more each time), and how long after
+ * the first one a new one is still made (a phone that says nothing takes 5 s a try). */
+#define LOCKDOWN_TRIES 8
+#define LOCKDOWN_WAIT_MS 2000
+#define LOCKDOWN_FOR_MS 25000
 
 struct wired {
     struct usbmux *mux;
@@ -128,6 +133,41 @@ static void copy_value(struct lockdown *ld, const char *key, char *out, size_t s
     pl_free(v);
 }
 
+/* ---------------- lockdown ---------------- */
+
+/* Opens lockdown and reads who the phone is. A phone that has just switched to its CarPlay configuration can accept
+ * the connection and reset it a second later, before any answer (seen with an iPhone 17 Pro Max): a new connection
+ * is tried then, until the phone answers, is gone, or the tries are used up. Returns 0 or -1. */
+static int open_lockdown(struct wired *w, const struct iphone_wired_config *cfg, const char *label,
+                         struct iphone_wired *out)
+{
+    int64_t until = now_ms() + LOCKDOWN_FOR_MS;
+    for (int tries = 1;; tries++) {
+        if ((w->ld = lockdown_open(w->mux, label, 5000))) {
+            copy_value(w->ld, "UniqueDeviceID", out->udid, sizeof(out->udid));
+            if (out->udid[0]) {
+                if (tries > 1)
+                    LOGI(TAG, "lockdown answered at try %d", tries);
+                return 0;
+            }
+            LOGE(TAG, "lockdown did not give the phone's UniqueDeviceID");
+            lockdown_close(w->ld);
+            w->ld = NULL;
+        }
+        if (!usbmux_alive(w->mux) || (cfg->cancelled && cfg->cancelled(cfg->user)))
+            return -1;
+        if (tries == LOCKDOWN_TRIES || now_ms() >= until) {
+            LOGE(TAG, "lockdown did not answer in %d tries", tries);
+            return -1;
+        }
+        int wait = tries * 500 < LOCKDOWN_WAIT_MS ? tries * 500 : LOCKDOWN_WAIT_MS;
+        LOGW(TAG, "lockdown try %d of %d failed: again in %d ms", tries, LOCKDOWN_TRIES, wait);
+        sleep_ms(wait);
+        if (cfg->cancelled && cfg->cancelled(cfg->user))
+            return -1;
+    }
+}
+
 /* ---------------- pairing ---------------- */
 
 /* Pairs this accessory with the phone, waiting for the user to unlock it and
@@ -197,16 +237,11 @@ int iphone_wired_open(struct cp_usb *usb, const struct iphone_wired_config *cfg,
     mkdir(dir, 0700);
     if (system_buid(dir, buid) != 0)
         goto fail;
-    if (!(w->mux = usbmux_start(usb, 5000)) || !(w->ld = lockdown_open(w->mux, label, 5000)))
+    if (!(w->mux = usbmux_start(usb, 5000)) || open_lockdown(w, cfg, label, out) != 0)
         goto fail;
-    copy_value(w->ld, "UniqueDeviceID", out->udid, sizeof(out->udid));
     copy_value(w->ld, "DeviceName", out->name, sizeof(out->name));
     copy_value(w->ld, "ProductVersion", out->ios, sizeof(out->ios));
-    if (!out->udid[0]) {
-        LOGE(TAG, "lockdown did not give the phone's UniqueDeviceID");
-        goto fail;
-    }
-    LOGI(TAG, "iPhone \"%s\", iOS %s, %s", out->name, out->ios, out->udid);
+    LOGI(TAG, "iPhone with iOS %s", out->ios);
     snprintf(path, sizeof(path), "%s/%s.plist", dir, out->udid);
 
     int repaired = 0;

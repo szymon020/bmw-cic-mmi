@@ -86,7 +86,7 @@ int usb_iphone_open(const char *udid, const char *state_dir, int timeout_ms, str
         goto fail_usb;
     snprintf(out->udid, sizeof(out->udid), "%s", l->phone.udid);
     if (udid && udid[0] && strcmp(udid, out->udid) != 0)
-        LOGW(TAG, "asked for iPhone %s, using %s (the first on USB)", udid, out->udid);
+        LOGW(TAG, "asked for another iPhone, using the first on USB");
 
     if (!(l->net = cp_net_start(l->ncm, out->address, sizeof(out->address)))) {
         iphone_wired_close(&l->phone);
@@ -97,8 +97,7 @@ int usb_iphone_open(const char *udid, const char *state_dir, int timeout_ms, str
     snprintf(out->ifname, sizeof(out->ifname), "%s", IFNAME);
     out->carkit = l->phone.carkit;
     out->priv = l;
-    LOGI(TAG, "iPhone %s (%s, iOS %s): carkit open, link %s mac=%s address=%s", out->udid,
-         l->phone.name, l->phone.ios, out->ifname, out->mac, out->address);
+    LOGI(TAG, "iPhone (iOS %s): carkit open, link %s", l->phone.ios, out->ifname);
     return 0;
 
 fail_usb:

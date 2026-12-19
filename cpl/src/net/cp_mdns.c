@@ -699,8 +699,10 @@ static void mdns_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_a
         pbuf_copy_partial(p, in, p->tot_len, 0);
         if (m->logged < 40) { /* what the phone asks for and publishes after it joined */
             m->logged++;
-            cp_log_hex(CP_LOG_DEBUG, TAG, (in[2] & 0x80) ? "answer from the phone" : "question from the phone", in,
-                       p->tot_len, 512);
+            /* Counts only. */
+            LOGD(TAG, "%s from the phone: %u bytes, %u questions, %u answers, %u authority, %u additional",
+                 (in[2] & 0x80) ? "answer" : "question", (unsigned)p->tot_len, in[4] << 8 | in[5], in[6] << 8 | in[7],
+                 in[8] << 8 | in[9], in[10] << 8 | in[11]);
         }
         struct cp_mdns_ctrl ctrl;
         memset(&ctrl, 0, sizeof(ctrl));

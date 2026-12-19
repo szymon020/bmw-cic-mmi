@@ -84,6 +84,7 @@ int kill(int, int);
 int shm_open(const char*, int, ...);
 void* mmap(void*, unsigned int, int, int, int, long);
 int munmap(void*, unsigned int);
+int devctl(int, int, void*, unsigned int, int*);   /* <devctl.h>: returns 0 (EOK) or an errno value */
 int* __get_errno_ptr(void);
 }
 #define errno (*__get_errno_ptr())
@@ -126,6 +127,7 @@ enum {
 #include "cpl_hmi.cpp"
 #endif
 #include "ptt_stock.h"
+#include "cpl_auto_mark.h"
 
 /* ---------------- minimal shim helpers (NOR flash) ---------------- */
 static unsigned int sh_put_int(char* buf, unsigned int pos, int v) {
@@ -721,7 +723,7 @@ static int ptt_stock_write() {
 }
 
 /* ---------------- early-boot nosvs.on + auto-open thread ---------------- */
-/* Runs at ~9-10 s after boot (before CPL_AUTO_DELAY_S and well before iSpeech starts). */
+/* Runs at ~9-10 s after boot (before the auto-open thread's wait and well before iSpeech starts). */
 static void nosvs_apply() {
     if (!sh_file_exists(CPL_NOSVS_ON)) return;
     if (!sh_file_exists(CPL_AUXSRC)) { sh_clog("nosvs.on: auxsrc not on the CIC"); return; }
@@ -744,32 +746,139 @@ static void nosvs_apply() {
     }
 }
 
+/* ---------------- early io-usb ---------------- */
+/* The CIC's process starter runs io-usb in its package CPL_STARTER_PKG, which the CIC's start manager asks for only
+ * once the navigation map is ready (~33 s into a CIC start; io-usb's device ~39 s). With Auto-open on, the auto-open
+ * thread makes that same request itself, as its first step (~10 s); the start manager's own request later finds the
+ * package running. The starter's client interface on CPL_STARTER_START: devctl STARTER_PACKAGE_COUNT
+ * (out: u32), devctl STARTER_PACKAGE_INFO (STARTER_INFO_BYTES; in: u32 index at +0; out: +0 requested state,
+ * +4 current state, +8 name), and a request = write {u32 command, u32 package index}. Requests are global (anyone's
+ * stop would stop it): only STARTER_RUN is ever written. Each call is answered at once by the starter, and this runs on
+ * the auto-open thread, never on HmiMain's. */
+static const unsigned STARTER_PACKAGE_COUNT = 0x40040504u, STARTER_PACKAGE_INFO = 0xC5180507u;
+enum { STARTER_INFO_BYTES = 0x518, STARTER_NAME_AT = 8, STARTER_NAME_MAX = 256, STARTER_MAX_PACKAGES = 512,
+       STARTER_RUN = 2, STARTER_POST_STARTING = 4 };
+enum { EARLY_NOT_ASKED, EARLY_REQUESTED, EARLY_RUNNING, EARLY_FAILED };
+static int sh_usb_logged = 0;
+static void early_log(const char* code_text, int a, const char* b_tag, int b) {
+    if (!sh_logs) return;
+    char m[200]; unsigned n = sh_put_str(m, 0, code_text);
+    if (a >= 0) n = sh_put_int(m, n, a);
+    if (b_tag) { n = sh_put_str(m, n, b_tag); n = sh_put_int(m, n, b); }
+    m[n] = 0;
+    sh_clog(m);
+}
+/* io-usb's device seen for the first time (each second of the auto-open thread until libcicplay is loaded). */
+static void early_usb_seen() {
+    if (sh_usb_logged || !sh_file_exists(CPL_IO_USB)) return;
+    sh_usb_logged = 1;
+    early_log("[cpl.iousb.up] io-usb up", -1, 0, 0);
+}
+static int early_find(int fd, unsigned* index, unsigned* requested, unsigned* state) {
+    static unsigned info[STARTER_INFO_BYTES / 4];   /* static: 1.3 KB kept off the thread's stack (used once) */
+    unsigned count = 0;
+    int rc = devctl(fd, (int)STARTER_PACKAGE_COUNT, &count, sizeof count, 0);
+    if (rc != 0 || !count || count > STARTER_MAX_PACKAGES) {
+        early_log("[cpl.iousb.count_failed] early io-usb: no package count, rc=", rc, " count=", (int)count);
+        return EARLY_FAILED;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        for (unsigned k = 0; k < STARTER_INFO_BYTES / 4; ++k) info[k] = 0;
+        info[0] = i;
+        rc = devctl(fd, (int)STARTER_PACKAGE_INFO, info, STARTER_INFO_BYTES, 0);
+        if (rc != 0) { early_log("[cpl.iousb.info_failed] early io-usb: no package info for index ", (int)i, " rc=", rc); return EARLY_FAILED; }
+        const char* name = (const char*)info + STARTER_NAME_AT;
+        const char* want = CPL_STARTER_PKG;
+        unsigned k = 0;
+        while (k < STARTER_NAME_MAX && want[k] && name[k] == want[k]) ++k;
+        if (want[k] || k >= STARTER_NAME_MAX || name[k]) continue;
+        *index = i; *requested = info[0]; *state = info[1];
+        return EARLY_REQUESTED;
+    }
+    early_log("[cpl.iousb.not_found] early io-usb: no " CPL_STARTER_PKG " among packages: ", (int)count, 0, 0);
+    return EARLY_FAILED;
+}
+/* EARLY_REQUESTED: the run request was written (the only case in which the auto-open thread shortens its wait). */
+static int early_request() {
+    if (sh_file_exists(CPL_AUTO_OFF) || sh_file_exists(CPL_AUTO_MARK)) {
+        early_log("[cpl.iousb.not_asked] early io-usb: not asked, Auto-open is off", -1, 0, 0);
+        return EARLY_NOT_ASKED;
+    }
+    int fd = open(CPL_STARTER_START, O_WRONLY);
+    if (fd < 0) { early_log("[cpl.iousb.open_failed] early io-usb: open " CPL_STARTER_START " failed, errno=", errno, 0, 0); return EARLY_FAILED; }
+    unsigned idx = 0, requested = 0, state = 0;
+    int r = early_find(fd, &idx, &requested, &state), e = -1;
+    const char* said = 0;
+    if (r == EARLY_REQUESTED) {
+        if (state == STARTER_RUN || state == STARTER_POST_STARTING) { r = EARLY_RUNNING; said = "[cpl.iousb.running] -> already running"; }
+        else if (requested == STARTER_RUN) { r = EARLY_RUNNING; said = "[cpl.iousb.running] -> already requested"; }
+        else {
+            unsigned req[2]; req[0] = STARTER_RUN; req[1] = idx;
+            if (write(fd, req, sizeof req) == (int)sizeof req) said = "[cpl.iousb.requested] -> requested";
+            else { e = errno; r = EARLY_FAILED; said = "[cpl.iousb.write_failed] -> request failed, errno="; }
+        }
+    }
+    close(fd);
+    if (said && sh_logs) {
+        /* "[code] early io-usb: FOURTH_PHASE index N state S -> what": the code first, as on every coded line */
+        const char* what = said; while (*what && *what != ' ') ++what;
+        char m[160]; unsigned n = 0;
+        for (const char* p = said; p < what; ++p) m[n++] = *p;
+        n = sh_put_str(m, n, " early io-usb: " CPL_STARTER_PKG " index "); n = sh_put_int(m, n, (int)idx);
+        n = sh_put_str(m, n, " state "); n = sh_put_int(m, n, (int)state); n = sh_put_str(m, n, what); m[n] = 0;
+        early_log(m, e, 0, 0);
+    }
+    return r;
+}
+
+/* The marker of an automatic start that the last CIC run did not finish (cpl_paths.h). 1: taken for a crash, the marker
+ * stays and Auto-open is off. 0: no marker, or the first one cut short: it is taken away and Auto-open goes on.
+ * CPL_AUTO_RETRY is on the HDD before the marker goes: cut short in between, the next CIC start finds both, so off. */
+static int sh_auto_crash() {
+    static int judged = 0;
+    if (!sh_file_exists(CPL_AUTO_MARK)) return 0;
+    if (judged) return 1;
+    judged = 1;
+    if (auto_mark_core_new()) { sh_clog("[cpl.auto.crash] auto-open: HmiMain crashed during the last automatic start -> off"); return 1; }
+    if (sh_file_exists(CPL_AUTO_RETRY)) { sh_clog("[cpl.auto.unfinished] auto-open: two automatic starts in a row did not finish -> off"); return 1; }
+    if (!sh_touch(CPL_AUTO_RETRY, 1) || unlink(CPL_AUTO_MARK) != 0) {
+        sh_clog_val("[cpl.auto.retry_failed] auto-open: autostart.run not replaced -> off, errno", errno);
+        return 1;
+    }
+    sh_clog("[cpl.auto.retry] auto-open: the last automatic start did not finish (CIC switched off?), trying once more");
+    return 0;
+}
+
 static void* ao_thread(void*) {
+    sh_auto_crash();   /* first: early_request() asks for nothing while the marker is there */
+    int early = early_request();   /* asks nothing (logged) while Auto-open is off */
     int ptt_ok = ptt_stock_write();
     nosvs_apply();
-    for (int i = 0; i < CPL_AUTO_DELAY_S && !g_ao_quit; ++i) {
+    /* The wait lets HmiMain finish its own start before libcicplay is loaded and a Connect can be posted. With io-usb
+       asked for early it is cut to CPL_AUTO_EARLY_DELAY_S: io-usb then comes ~5 s after create, the default wait would
+       throw that gain away. */
+    int delay = early == EARLY_REQUESTED ? CPL_AUTO_EARLY_DELAY_S : CPL_AUTO_DELAY_S;
+    for (int i = 0; i < delay && !g_ao_quit; ++i) {
         sleep(1);
+        early_usb_seen();
         if (!ptt_ok) ptt_ok = ptt_stock_write();           /* /mnt/hbdebug not there yet */
     }
     if (g_ao_quit || !sh_app) return 0;
-    int waiting = 0, crash_logged = 0, lib_failed = 0;
+    /* Again, should the HDD not have been there at create: with Connect pressed already the loop below is skipped, and
+       ao_loop only looks whether the marker is there. */
+    sh_auto_crash();
+    int lib_failed = 0;
     while (!g_ao_quit && sh_app && !sh_hmi) {
-        int crash = sh_file_exists(CPL_AUTO_MARK);
+        int crash = sh_auto_crash();
         int off = sh_file_exists(CPL_AUTO_OFF);
-        if (crash && !crash_logged) {
-            crash_logged = 1;
-            sh_clog("auto-open: autostart.run left by an unfinished automatic start -> off");
-        }
+        early_usb_seen();
+        /* Not only once io-usb is up: loading takes about 2 s while the CIC starts, and is done by then. Its loop waits
+           for io-usb. */
         if (!crash && !off && !lib_failed) {
-            if (!sh_file_exists(CPL_IO_USB)) {
-                if (!waiting) { waiting = 1; sh_clog("auto-open: waiting for io-usb"); }
-            } else {
-                waiting = 0;
-                if (load_hmi(0)) break;
-                lib_failed = 1;
-                sh_clog("auto-open: libcicplay not usable");
-            }
-        } else waiting = 0;
+            if (load_hmi(0)) { sh_clog("auto-open: libcicplay loaded"); break; }
+            lib_failed = 1;
+            sh_clog("auto-open: libcicplay not usable");
+        }
         sleep(1);
     }
     if (!g_ao_quit && sh_app && sh_hmi) sh_hmi->ao_loop(&g_ao_quit);
@@ -798,7 +907,7 @@ extern "C" void* cpl_create(bmw::IDispatcher& dispatcher, const char* name,
     sh_app = app;
     capture_hmi_pu();
     g_ao_quit = 0;
-    sh_spawn(&ao_thread);     /* runs nosvs_apply(), then sleeps CPL_AUTO_DELAY_S */
+    sh_spawn(&ao_thread);     /* asks for io-usb early (Auto-open on), runs nosvs_apply(), then waits */
     return app;
 }
 

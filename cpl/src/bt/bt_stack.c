@@ -547,12 +547,9 @@ static void handle_hci_event(struct bt_stack *bt, const uint8_t *evt, size_t len
         }
         pthread_mutex_unlock(&bt->lock);
     } else if (code == HCI_EVT_CONN_REQUEST && plen >= 10) {
-        uint8_t p_le[6], p_msb[6];
-        char m[18];
+        uint8_t p_le[6];
         memcpy(p_le, p, 6);
-        bd_from_le(p_le, p_msb);
-        fmt_mac(p_msb, m);
-        LOGI(TAG, "incoming BT connection from %s (link_type=%u)", m, (unsigned)p[9]);
+        LOGI(TAG, "incoming BT connection (link_type=%u)", (unsigned)p[9]);
         bt->outgoing = 0; /* also when our own call is on its way: this one comes first */
         uint8_t reply[7];
         memcpy(reply, p_le, 6);
@@ -568,7 +565,7 @@ static void handle_hci_event(struct bt_stack *bt, const uint8_t *evt, size_t len
         int ours = bt->paging && bt->outgoing;
         bt->paging = 0;
         if (status != 0) {
-            LOGW(TAG, "BT connection to %s failed (status=0x%02x)", m, (unsigned)status);
+            LOGW(TAG, "BT connection failed (status=0x%02x)", (unsigned)status);
             if (!bt->connected)
                 bt->outgoing = 0;
             if (ours && !bt->connected)
@@ -577,7 +574,7 @@ static void handle_hci_event(struct bt_stack *bt, const uint8_t *evt, size_t len
         }
         bt->page_at = 0;
         bt->page_fails = 0;
-        LOGI(TAG, "BT ACL connected to %s handle=0x%04x (%s)", m, (unsigned)handle,
+        LOGI(TAG, "BT ACL connected handle=0x%04x (%s)", (unsigned)handle,
              bt->outgoing ? "outgoing" : "incoming");
         bt->connected = 1;
         bt->acl_handle = handle;
@@ -666,13 +663,11 @@ static void handle_hci_event(struct bt_stack *bt, const uint8_t *evt, size_t len
         }
     } else if (code == HCI_EVT_LINK_KEY_NOTIFY && plen >= 23) {
         uint8_t p_msb[6];
-        char m[18];
         bd_from_le(p, p_msb);
-        fmt_mac(p_msb, m);
         pthread_mutex_lock(&bt->lock);
         bond_put_locked(bt, p_msb, p + 6, p[22]);
         pthread_mutex_unlock(&bt->lock);
-        LOGI(TAG, "saved Bluetooth link key for %s (type=%u)", m, (unsigned)p[22]);
+        LOGI(TAG, "saved the phone's Bluetooth link key (type=%u)", (unsigned)p[22]);
     } else if (code == HCI_EVT_CMD_STATUS && plen >= 4) {
         uint8_t st = p[0];
         uint16_t op = le16(p + 2);
@@ -796,6 +791,14 @@ static void *acl_thread_main(void *arg)
     return NULL;
 }
 
+/* Inquiry + Page scan enabled so iPhones can discover & pair. */
+void bt_stack_open(struct bt_stack *bt)
+{
+    uint8_t scan = 0x03, rp[16];
+    if (bt)
+        (void)hci_cmd_sync(bt, HCI_OP_WRITE_SCAN_ENABLE, &scan, 1, rp, sizeof(rp), 2000);
+}
+
 static int hci_init_controller(struct bt_stack *bt)
 {
     uint8_t rp[16];
@@ -874,12 +877,11 @@ static int hci_init_controller(struct bt_stack *bt)
     memcpy(eir + o, CARPLAY_EIR_UUID_LE, 16);
     (void)hci_cmd_sync(bt, HCI_OP_WRITE_EIR, eir, sizeof(eir), rp, sizeof(rp), 2000);
 
-    /* Inquiry + Page scan enabled so iPhones can discover & pair. */
-    uint8_t scan = 0x03;
-    (void)hci_cmd_sync(bt, HCI_OP_WRITE_SCAN_ENABLE, &scan, 1, rp, sizeof(rp), 2000);
+    if (!bt->cfg.closed) /* else off, as the reset left it */
+        bt_stack_open(bt);
 
-    LOGI(TAG, "BT controller ready: mac=%s name='%s' acl_mtu=%u bonds=%d", bt->mac_text,
-         bt->local_name, (unsigned)bt->acl_mtu, bt->nbonds);
+    LOGI(TAG, "BT controller ready: name='%s' acl_mtu=%u bonds=%d", bt->local_name,
+         (unsigned)bt->acl_mtu, bt->nbonds);
     return 0;
 }
 
@@ -1020,9 +1022,7 @@ int bt_stack_page_bonded(struct bt_stack *bt, int force)
     p[12] = 0x01; /* Allow role switch */
     bt->paging = 1;
     bt->outgoing = 1;
-    char m[18];
-    fmt_mac(target, m);
-    LOGI(TAG, "paging bonded iPhone %s", m);
+    LOGI(TAG, "paging the bonded iPhone");
     if (hci_send_cmd(bt, HCI_OP_CREATE_CONN, p, sizeof(p)) != 0) {
         bt->paging = 0;
         bt->outgoing = 0;
@@ -1052,7 +1052,7 @@ void bt_stack_mark_manual_disconnect(struct bt_stack *bt, const char *peer_mac)
     if (b)
         b->manual_disconnect = 1;
     pthread_mutex_unlock(&bt->lock);
-    LOGI(TAG, "marked %s manually disconnected (no auto-page until Connect or reboot)", peer_mac);
+    LOGI(TAG, "the phone marked manually disconnected (no auto-page until Connect or reboot)");
 }
 
 void bt_stack_clear_manual_disconnect(struct bt_stack *bt)

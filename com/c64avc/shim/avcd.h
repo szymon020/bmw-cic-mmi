@@ -64,20 +64,6 @@ void avcd_chg_arm(avcd_t *d, uint8_t *rows, uint32_t n);
 void avcd_chg_take(avcd_t *d, int *full);
 void avcd_chg_forget(avcd_t *d);
 
-/* Early rows (rgbout.h RGBOUT_EARLY), queried from the decoder's row hook at the end of each completed MB row.
- * 1: the planes of the picture being decoded and mb_rows = completed MB rows that are reconstructed and
- * deblocked, except that later deblocking still changes the last 3 luma and 1 chroma rows of MB row
- * mb_rows - 1. 0: this picture cannot be judged (MBAFF, field, deferred deblocking, cropping, display order).
- * -1: the MBs do not come in raster order: nothing written early for this picture may be kept. */
-typedef struct avcd_early {
-    uint8_t *src_y, *src_uv;
-    uint32_t y_strd, uv_strd, wd, ht;
-    uint32_t mb_rows;
-} avcd_early_t;
-int avcd_early(avcd_t *d, avcd_early_t *e);
-/* MBs the changed-rows hook has seen of the picture just decoded = the picture's MBs (before avcd_chg_take) */
-int avcd_early_complete(avcd_t *d);
-
 /* Row hook: the decoder calls it once per MB row when set; the shim installs its yield handler here. */
 extern void (*ih264d_bmw_row_hook)(void);
 

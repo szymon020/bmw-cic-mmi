@@ -238,14 +238,12 @@ static void *tunnel_main(void *arg)
     /* The phone may reconnect; each connection restarts the frame counter. */
     while (!atomic_load(&iap->stop)) {
         struct ap_addr peer;
-        char text[72];
         int fd = ap_net_accept(iap->listen_fd, AP_POLL_MS, &peer);
         if (fd == AP_NET_ACCEPT_TIMEOUT)
             continue;
         if (fd < 0)
             break;
-        ap_addr_text(&peer, text, sizeof(text));
-        LOGI(TAG, "iAP tunnel connected remote=%s", text);
+        LOGI(TAG, "iAP tunnel connected");
         iap->cipher.read_counter = 0;
         pthread_mutex_lock(&iap->lock);
         iap->peer_connected = true;

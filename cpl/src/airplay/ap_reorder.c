@@ -65,6 +65,8 @@ void ap_reorder_reset(struct ap_reorder *r)
     r->started = false;
 }
 
+void ap_reorder_set_wait(struct ap_reorder *r, unsigned wait_ms) { r->wait_ns = (uint64_t)wait_ms * 1000000u; }
+
 const struct ap_reorder_stats *ap_reorder_stats(const struct ap_reorder *r) { return &r->stats; }
 
 /* Delivers the held packets that follow without a gap. */

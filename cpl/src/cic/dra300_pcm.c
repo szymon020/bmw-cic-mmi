@@ -44,7 +44,10 @@
 
 #define CODEC_WAVE 0x50                      /* W AudPrepareStartCmd 0x11d00, media type 0x2000 */
 #define PACK_TYPE_WAVE 0x50                  /* W FillPseudoPack 0x12a00 */
-#define PACK_HDR 32
+#define CODEC_M4A 0x13                       /* W AudPrepareStartCmd, media type 0x800: AAC-LC without ADTS */
+#define PACK_TYPE_M4A 0x44                   /* W FillPseudoPack, media type 0x800 */
+#define AAC_UNIT_SAMPLES 1024u
+#define PACK_HDR DRA300_PACK_HDR
 #define BUF_PUSH 0x800                       /* W mmipc_initialize: user+0x21c == 1 */
 #define BUF_PULL 0x8000
 #define SG_ENTRIES_MAX 7                     /* W process_iov_elements: sends at 7 entries */
@@ -181,6 +184,7 @@ struct dra300_pcm {
     pthread_mutex_t lock;
     pthread_cond_t cond;
     int rate, channels, bits, frame_bytes, push, reply_ms;
+    int aac;                                  /* the session's codec: 0 WAVE, 1 AAC-LC units */
     unsigned buf_size;
     int max_packs;                            /* a buffer goes when it holds this many packs (or is full) */
 
@@ -191,9 +195,12 @@ struct dra300_pcm {
     uint32_t fill[2];
     int packs[2];                             /* packs in it (several share the last entry beyond SG_ENTRIES_MAX) */
     int busy[2];                              /* with the DSP until its return callback */
+    uint32_t busy_bytes[2];                   /* bytes in it when it went */
+    uint64_t stream_bytes;                    /* AAC: bytes handed to the DSP since the open: where its range stands */
     int cur;
     int first_pack;                           /* +0xF of the next pack */
     uint64_t disc_bytes;                      /* PCM bytes since start/flush: pack position */
+    uint64_t disc_units;                      /* AAC units since start/flush: pack position */
     int broken;
     int paused;
 
@@ -314,6 +321,11 @@ int dra300_pcm_format_ok(int rate, int channels, int bits)
     return 0;
 }
 
+/* The sample-rate index a 0x44 pack carries (W GetM4ASampleRateIndex 0x125a0), or -1: only what CarPlay sends. */
+static int aac_rate_index(int rate) { return rate == 48000 ? 3 : rate == 44100 ? 4 : -1; }
+
+int dra300_aac_format_ok(int rate, int channels) { return channels == 2 && aac_rate_index(rate) >= 0; }
+
 static int cmd_allowed(unsigned id)
 {
     size_t i;
@@ -365,7 +377,7 @@ static int cmd_build(uint8_t out[CMD_SIZE], unsigned id, const uint8_t *payload,
     return DRA300_OK;
 }
 
-/* The one builder of START: always {1, 0x50 WAVE, 0} (W AudPrepareStartCmd, media type 0x2000),
+/* The one builder of a WAVE session's START: always {1, 0x50 WAVE, 0} (W AudPrepareStartCmd, media type 0x2000),
  * and only for a format the firmware's WAVE decoder accepts. */
 static int start_build(uint8_t out[CMD_SIZE], int rate, int channels, int bits)
 {
@@ -374,6 +386,20 @@ static int start_build(uint8_t out[CMD_SIZE], int rate, int channels, int bits)
     if (!dra300_pcm_format_ok(rate, channels, bits)) {
         LOGE(TAG, "[%s] START refused: %d Hz %d ch %d bit is not a WAVE format the DSP accepts",
              dra300_pcm_strerror(DRA300_E_FORMAT), rate, channels, bits);
+        return DRA300_E_FORMAT;
+    }
+    cmd_frame(out, CMD_START, payload, sizeof(payload));
+    return DRA300_OK;
+}
+
+/* The one builder of an AAC session's START: always {1, 0x13 M4A, 0} (W AudPrepareStartCmd, media type 0x800). */
+static int start_build_aac(uint8_t out[CMD_SIZE], int rate, int channels)
+{
+    static const uint8_t payload[3] = {1, CODEC_M4A, 0};
+    memset(out, 0, CMD_SIZE);
+    if (!dra300_aac_format_ok(rate, channels)) {
+        LOGE(TAG, "[%s] START refused: AAC-LC %d Hz %d ch is not a format this module sends",
+             dra300_pcm_strerror(DRA300_E_FORMAT), rate, channels);
         return DRA300_E_FORMAT;
     }
     cmd_frame(out, CMD_START, payload, sizeof(payload));
@@ -393,10 +419,15 @@ static int cmd_check(const struct dra300_pcm *p, const uint8_t *m)
         why = "command id not in the allowed set";
     else if (len > CMD_PAYLOAD_MAX)
         why = "payload too long";
-    else if (id == CMD_START &&
+    else if (id == CMD_START && p->aac &&
+             (len != 3 || m[CMD_HDR] != 1 || m[CMD_HDR + 1] != CODEC_M4A || m[CMD_HDR + 2] != 0))
+        why = "START is not codec 0x13 (AAC-LC units) in an AAC session";
+    else if (id == CMD_START && p->aac && !dra300_aac_format_ok(p->rate, p->channels))
+        why = "START for an AAC format this module does not send";
+    else if (id == CMD_START && !p->aac &&
              (len != 3 || m[CMD_HDR] != 1 || m[CMD_HDR + 1] != CODEC_WAVE || m[CMD_HDR + 2] != 0))
         why = "START is not codec 0x50 (WAVE)";
-    else if (id == CMD_START && !dra300_pcm_format_ok(p->rate, p->channels, p->bits))
+    else if (id == CMD_START && !p->aac && !dra300_pcm_format_ok(p->rate, p->channels, p->bits))
         why = "START for a format the WAVE decoder refuses";
     if (!why) {
         for (i = 0; i < CMD_HDR + padded; i += 4)
@@ -441,6 +472,32 @@ static int pack_build(uint8_t h[PACK_HDR], int rate, int channels, int bits, uin
     h[0x12] = (uint8_t)channels;
     h[0x13] = (uint8_t)bits;              /* W GetWAVBitsPerSampleIndex: the bit count itself */
     put_be32(h + 0x14, (uint32_t)rate);
+    put_be32(h + 0x18, pos_ms);
+    return DRA300_OK;
+}
+
+/* The same for one AAC-LC access unit (W FillPseudoPack, the 0x800 branch): only the sample-rate index follows the
+ * stream type, the rest of the codec bytes stay 0. */
+static int pack_build_aac(uint8_t h[PACK_HDR], int rate, uint32_t len, int first, uint32_t pos_ms)
+{
+    const int idx = aac_rate_index(rate);
+    memset(h, 0, PACK_HDR);
+    if (idx < 0 || !len || len > DRA300_AAC_UNIT_MAX) {
+        LOGE(TAG, "[%s] pack refused: AAC unit of %u bytes at %d Hz", dra300_pcm_strerror(DRA300_E_FORMAT),
+             (unsigned)len, rate);
+        return DRA300_E_FORMAT;
+    }
+    h[2] = 0x01;
+    h[3] = 0xBA;
+    h[4] = 0x80;
+    put_be32(h + 6, len);
+    h[0xA] = 0x01;
+    h[0xB] = 0x89;
+    h[0xC] = 0xC3;
+    h[0xD] = 0xF8;
+    h[0xE] = PACK_TYPE_M4A;
+    h[0xF] = first ? 1 : 0;
+    h[0x10] = (uint8_t)idx;
     put_be32(h + 0x18, pos_ms);
     return DRA300_OK;
 }
@@ -651,7 +708,7 @@ static int cmd_do(struct dra300_pcm *p, unsigned id, const uint8_t *payload, uns
 static int start_do(struct dra300_pcm *p, int wait_ms)
 {
     uint8_t buf[CMD_SIZE];
-    int r = start_build(buf, p->rate, p->channels, p->bits);
+    int r = p->aac ? start_build_aac(buf, p->rate, p->channels) : start_build(buf, p->rate, p->channels, p->bits);
     if (r != DRA300_OK) {
         pthread_mutex_lock(&p->lock);
         p->st.refused++;
@@ -683,6 +740,8 @@ static int submit(struct dra300_pcm *p, int i)
     }
     pthread_mutex_lock(&p->lock);
     p->st.buffers_sent++;
+    p->busy_bytes[i] = p->fill[i];
+    p->stream_bytes += p->fill[i];
     pthread_mutex_unlock(&p->lock);
     memset(&p->sg[i], 0, sizeof(p->sg[i]));
     p->fill[i] = 0;
@@ -723,6 +782,7 @@ void dra300_pcm_cfg_default(struct dra300_pcm_cfg *cfg)
     cfg->push = 1;
     cfg->reply_ms = 1000;
     cfg->pull_packs = SG_ENTRIES_MAX;
+    cfg->aac = 0;
 }
 
 /* Closes what is open; p is freed unless a channel did not close (its thread could still call
@@ -781,7 +841,13 @@ struct dra300_pcm *dra300_pcm_open(const struct dra300_pcm_cfg *cfg)
         LOGE(TAG, "[%s] open without a config", dra300_pcm_strerror(DRA300_E_ARG));
         return NULL;
     }
-    if (!dra300_pcm_format_ok(cfg->rate, cfg->channels, cfg->bits)) {
+    if (cfg->aac && (!dra300_aac_format_ok(cfg->rate, cfg->channels) || cfg->push)) {
+        LOGE(TAG, "[%s] AAC-LC %d Hz %d ch, %s mode refused: units go out at 44100 or 48000 Hz, 2 ch, in pull mode; "
+                  "nothing opened",
+             dra300_pcm_strerror(DRA300_E_FORMAT), cfg->rate, cfg->channels, cfg->push ? "push" : "pull");
+        return NULL;
+    }
+    if (!cfg->aac && !dra300_pcm_format_ok(cfg->rate, cfg->channels, cfg->bits)) {
         LOGE(TAG, "[%s] %d Hz %d ch %d bit refused: the DSP's WAVE decoder takes 1..2 ch, 8/16/24/32 bit, "
                   "8000..48000 Hz (9 rates); nothing opened",
              dra300_pcm_strerror(DRA300_E_FORMAT), cfg->rate, cfg->channels, cfg->bits);
@@ -806,6 +872,7 @@ struct dra300_pcm *dra300_pcm_open(const struct dra300_pcm_cfg *cfg)
     p->channels = cfg->channels;
     p->bits = cfg->bits;
     p->frame_bytes = cfg->channels * cfg->bits / 8;
+    p->aac = cfg->aac != 0;
     p->push = cfg->push;
     p->reply_ms = cfg->reply_ms;
     p->buf_size = cfg->push ? BUF_PUSH : BUF_PULL;
@@ -844,10 +911,15 @@ struct dra300_pcm *dra300_pcm_open(const struct dra300_pcm_cfg *cfg)
         p->strm = NULL;
         goto fail;
     }
-    LOGI(TAG, "decoder 3 open (%s, command 0x%02x, stream 0x%02x, 2 x %u bytes): %d Hz %d ch %d bit, %s mode, "
-              "a buffer at %d packs",
-         ipc->name, CMD_CHANNEL, STREAM_CHANNEL, p->buf_size, p->rate, p->channels, p->bits,
-         p->push ? "push" : "pull", p->push ? 1 : p->max_packs);
+    if (p->aac)
+        LOGI(TAG, "decoder 3 open (%s, command 0x%02x, stream 0x%02x, 2 x %u bytes): AAC-LC units %d Hz %d ch, pull "
+                  "mode, a buffer at %d units",
+             ipc->name, CMD_CHANNEL, STREAM_CHANNEL, p->buf_size, p->rate, p->channels, p->max_packs);
+    else
+        LOGI(TAG, "decoder 3 open (%s, command 0x%02x, stream 0x%02x, 2 x %u bytes): %d Hz %d ch %d bit, %s mode, "
+                  "a buffer at %d packs",
+             ipc->name, CMD_CHANNEL, STREAM_CHANNEL, p->buf_size, p->rate, p->channels, p->bits,
+             p->push ? "push" : "pull", p->push ? 1 : p->max_packs);
 
     /* W mmipc_Resume 0x16640: RESET_CONSUMED_BYTES (result unused), STOP, PUSH_OR_PULL and
      * START must be answered, FLUSH only when pending, RESUME (result unused). */
@@ -869,20 +941,114 @@ struct dra300_pcm *dra300_pcm_open(const struct dra300_pcm_cfg *cfg)
     }
     rc = start_do(p, p->reply_ms);
     if (rc < 0) {
-        LOGE(TAG, "[%s] START (WAVE %d Hz %d ch %d bit) failed", dra300_pcm_strerror(rc), p->rate, p->channels,
-             p->bits);
+        if (p->aac)
+            LOGE(TAG, "[%s] START (AAC-LC units %d Hz %d ch) failed", dra300_pcm_strerror(rc), p->rate, p->channels);
+        else
+            LOGE(TAG, "[%s] START (WAVE %d Hz %d ch %d bit) failed", dra300_pcm_strerror(rc), p->rate, p->channels,
+                 p->bits);
         goto fail;
     }
     rc = cmd_do(p, CMD_RESUME, NULL, 0, p->reply_ms);
     if (rc < 0)
         LOGW(TAG, "[%s] RESUME: going on (mmipc_writer ignores it too)", dra300_pcm_strerror(rc));
     log_dsp_msgs(p);
-    LOGI(TAG, "decoder 3 started: WAVE (0x50) %d Hz %d ch %d bit", p->rate, p->channels, p->bits);
+    if (p->aac)
+        LOGI(TAG, "decoder 3 started: AAC-LC units (0x13) %d Hz %d ch", p->rate, p->channels);
+    else
+        LOGI(TAG, "decoder 3 started: WAVE (0x50) %d Hz %d ch %d bit", p->rate, p->channels, p->bits);
     return p;
 fail:
     log_dsp_msgs(p);
     teardown(p);
     return NULL;
+}
+
+/* Counts the pack just put at p->fill[i] (size bytes with its header and padding) into buffer i's list. */
+static void list_pack(struct dra300_pcm *p, int i, uint32_t size)
+{
+    if (p->sg[i].count < SG_ENTRIES_MAX) {
+        p->sg[i].e[p->sg[i].count].size = size;
+        p->sg[i].e[p->sg[i].count].offset = p->fill[i];
+        p->sg[i].e[p->sg[i].count].mem_id = p->mem[i].id;
+        p->sg[i].count++;
+    } else {
+        p->sg[i].e[p->sg[i].count - 1].size += size;   /* right after it in the buffer */
+    }
+    p->packs[i]++;
+    p->fill[i] += size;
+    p->first_pack = 0;
+    p->st.packs++;
+}
+
+/* Zero bytes at the end of buffer i up to the end of the DSP's range, as the last list entry's continuation (or an entry
+ * of their own). Returns how many. */
+static uint32_t pad_to_range(struct dra300_pcm *p, int i)
+{
+    const uint32_t at = (uint32_t)((p->stream_bytes + p->fill[i]) % DRA300_RANGE);
+    uint32_t n = at ? DRA300_RANGE - at : 0u;
+    if (n > p->buf_size - p->fill[i])
+        n = 0;                       /* cannot happen with pull buffers (32 KB) */
+    if (!n)
+        return 0;
+    memset((uint8_t *)p->mem[i].ptr + p->fill[i], 0, n);
+    if (p->sg[i].count && p->sg[i].count >= SG_ENTRIES_MAX) {
+        p->sg[i].e[p->sg[i].count - 1].size += n;
+    } else {
+        p->sg[i].e[p->sg[i].count].size = n;
+        p->sg[i].e[p->sg[i].count].offset = p->fill[i];
+        p->sg[i].e[p->sg[i].count].mem_id = p->mem[i].id;
+        p->sg[i].count++;
+    }
+    p->fill[i] += n;
+    p->st.pad_bytes += n;
+    return n;
+}
+
+int dra300_pcm_write_unit(struct dra300_pcm *p, const uint8_t *au, size_t len, int timeout_ms, int pad,
+                          uint32_t *pad_bytes)
+{
+    const uint32_t padded = ((uint32_t)len + 3u) & ~3u;
+    struct timespec dl;
+    uint8_t *dst;
+    int i, r;
+    if (pad_bytes)
+        *pad_bytes = 0;
+    if (!p || !p->aac || !au || !len || len > DRA300_AAC_UNIT_MAX || timeout_ms < 0)
+        return DRA300_E_ARG;
+    if (p->broken)
+        return DRA300_E_BROKEN;
+    deadline_in(&dl, timeout_ms);
+    for (;;) {
+        i = p->cur;
+        if (!wait_free(p, i, timeout_ms ? &dl : NULL)) {
+            log_dsp_msgs(p);
+            return DRA300_E_TIMEOUT;
+        }
+        if (p->buf_size - p->fill[i] >= PACK_HDR + padded)
+            break;
+        r = submit(p, i);   /* no room for it: what is in the buffer goes now */
+        if (r < 0)
+            return r;
+    }
+    dst = (uint8_t *)p->mem[i].ptr + p->fill[i];
+    r = pack_build_aac(dst, p->rate, (uint32_t)len, p->first_pack,
+                       (uint32_t)(p->disc_units * AAC_UNIT_SAMPLES * 1000u / (uint64_t)p->rate));
+    if (r != DRA300_OK)
+        return r;
+    memcpy(dst + PACK_HDR, au, len);
+    memset(dst + PACK_HDR + len, 0, padded - len);
+    list_pack(p, i, PACK_HDR + padded);
+    p->disc_units++;
+    p->st.bytes_written += len;
+    r = DRA300_OK;
+    if (p->packs[i] >= p->max_packs) {
+        const uint32_t n = pad ? pad_to_range(p, i) : 0u;
+        if (pad_bytes)
+            *pad_bytes = n;
+        r = submit(p, i);
+    }
+    log_dsp_msgs(p);
+    return r < 0 ? r : 1;
 }
 
 long dra300_pcm_write(struct dra300_pcm *p, const void *pcm, size_t frames, int timeout_ms)
@@ -891,7 +1057,7 @@ long dra300_pcm_write(struct dra300_pcm *p, const void *pcm, size_t frames, int 
     size_t done = 0;
     struct timespec dl;
     int timed_out = 0;
-    if (!p || (!pcm && frames) || timeout_ms < 0)
+    if (!p || p->aac || (!pcm && frames) || timeout_ms < 0)
         return DRA300_E_ARG;
     if (p->broken)
         return DRA300_E_BROKEN;
@@ -925,20 +1091,9 @@ long dra300_pcm_write(struct dra300_pcm *p, const void *pcm, size_t frames, int 
         }
         memcpy(dst + PACK_HDR, src + done * (size_t)p->frame_bytes, len);
         memset(dst + PACK_HDR + len, 0, padded - len);
-        if (p->sg[i].count < SG_ENTRIES_MAX) {
-            p->sg[i].e[p->sg[i].count].size = PACK_HDR + padded;
-            p->sg[i].e[p->sg[i].count].offset = p->fill[i];
-            p->sg[i].e[p->sg[i].count].mem_id = p->mem[i].id;
-            p->sg[i].count++;
-        } else {
-            p->sg[i].e[p->sg[i].count - 1].size += PACK_HDR + padded;   /* right after it in the buffer */
-        }
-        p->packs[i]++;
-        p->fill[i] += PACK_HDR + padded;
-        p->first_pack = 0;
+        list_pack(p, i, PACK_HDR + padded);
         p->disc_bytes += len;
         p->st.bytes_written += len;
-        p->st.packs++;
         done += n;
         if (p->fill[i] == p->buf_size || p->packs[i] >= p->max_packs) {
             r = submit(p, i);
@@ -1000,6 +1155,26 @@ int dra300_pcm_flush(struct dra300_pcm *p)
     dropped = drop_unsent(p);
     p->first_pack = 1;
     p->disc_bytes = 0;
+    p->disc_units = 0;
+    if (p->aac && !p->push && p->stream_bytes % DRA300_RANGE) {
+        /* the range being filled goes into its ring before the FLUSH: after it, its packs would be decoded at the
+         * start of what comes next */
+        struct timespec dl;
+        uint32_t n = 0;
+        int i = p->cur, back;
+        deadline_in(&dl, DRA300_FLUSH_PAD_MS);
+        if (wait_free(p, i, &dl)) {
+            n = pad_to_range(p, i);
+            r = submit(p, i);
+            if (r < 0)
+                return r;
+        }
+        back = wait_free(p, 0, &dl) && wait_free(p, 1, &dl);
+        if (!n || !back)
+            LOGW(TAG, "[%s] flush: the DSP's range not completed (%u zero bytes sent, buffers back %d in %d ms): "
+                      "what it holds of it comes after the FLUSH",
+                 dra300_pcm_strerror(DRA300_E_TIMEOUT), (unsigned)n, back, DRA300_FLUSH_PAD_MS);
+    }
     r = cmd_do(p, CMD_FLUSH, NULL, 0, p->reply_ms);
     LOGI(TAG, "flush: %llu unsent bytes dropped, %s", (unsigned long long)dropped,
          r == DRA300_NOT_SENT ? "FLUSH not sent (push mode)" : r == DRA300_OK ? "FLUSH answered"
@@ -1040,6 +1215,8 @@ static int stats_do(struct dra300_pcm *p, int query_ms, struct dra300_pcm_stats 
     pthread_mutex_lock(&p->lock);
     *st = p->st;
     st->buffers_with_dsp = p->busy[0] + p->busy[1];
+    st->stream_bytes = p->stream_bytes;
+    st->with_dsp_bytes = (p->busy[0] ? p->busy_bytes[0] : 0u) + (p->busy[1] ? p->busy_bytes[1] : 0u);
     pthread_mutex_unlock(&p->lock);
     return r;
 }
@@ -1132,10 +1309,11 @@ void dra300_pcm_close(struct dra300_pcm *p, int play_out_ms)
     pthread_mutex_lock(&p->lock);
     st = p->st;
     pthread_mutex_unlock(&p->lock);
-    LOGI(TAG, "decoder 3 closed: %llu bytes in %lu packs, %lu buffers sent / %lu back, %llu bytes dropped "
-              "(%llu now), DSP consumed %u, level %u, %lu time infos, %lu error replies, %lu refused, "
-              "%lu stream messages, %lu unknown returns, %lu messages not logged",
-         (unsigned long long)st.bytes_written, st.packs, st.buffers_sent, st.buffers_returned,
+    LOGI(TAG, "decoder 3 closed: %llu bytes in %lu packs (%llu zero bytes to end its ranges), %lu buffers sent / %lu "
+              "back, %llu bytes dropped (%llu now), DSP consumed %u, level %u, %lu time infos, %lu error replies, "
+              "%lu refused, %lu stream messages, %lu unknown returns, %lu messages not logged",
+         (unsigned long long)st.bytes_written, st.packs, (unsigned long long)st.pad_bytes, st.buffers_sent,
+         st.buffers_returned,
          (unsigned long long)st.bytes_dropped, (unsigned long long)dropped, (unsigned)st.dsp_consumed,
          (unsigned)st.dsp_level, st.timeinfo_replies, st.error_replies, st.refused, p->stream_msgs,
          p->unknown_returns, st.msgs_lost);

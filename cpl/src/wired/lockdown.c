@@ -338,7 +338,7 @@ static int cert_parses(const struct pl *dict, const char *name, const char *path
     mbedtls_x509_crt_free(&crt);
     free(pem);
     if (rc != 0)
-        LOGW(TAG, "%s: %s does not parse (-0x%04x)", path, name, (unsigned)-rc);
+        LOGW(TAG, "pair record: %s does not parse (-0x%04x)", name, (unsigned)-rc);
     return rc ? -1 : 0;
 }
 
@@ -358,14 +358,14 @@ int pair_record_load(struct pair_record *pr, const char *path)
     free(buf);
     if (pr->dict && (!pl_get_string(pr->dict, "HostID") || !pl_get_data(pr->dict, "RootCertificate") ||
                      !pl_get_data(pr->dict, "RootPrivateKey"))) {
-        LOGW(TAG, "%s is not a complete pair record", path);
+        LOGW(TAG, "the saved pair record is not complete");
         pl_free(pr->dict);
         pr->dict = NULL;
     }
     /* A record from before the certificates had names (TLS cannot load it):
      * dropped, so the phone is paired again. */
     if (pr->dict && cert_parses(pr->dict, "RootCertificate", path) != 0) {
-        LOGW(TAG, "%s: pair record not usable for TLS: pairing again", path);
+        LOGW(TAG, "pair record not usable for TLS: pairing again");
         pl_free(pr->dict);
         pr->dict = NULL;
     }

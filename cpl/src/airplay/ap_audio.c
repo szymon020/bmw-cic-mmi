@@ -41,7 +41,8 @@
 /* Lost packets of a held stream (ap_playout) are asked for again, over the control ports, with AirPlay's retransmit
  * request (as shairport-sync's rtp_request_resend): 80 d5, length 1, the first sequence number, how many. The phone
  * answers with 80 d6, 2 bytes, and the packet as it was. The hold gives the time: in the car units came 570 ms or
- * more before their release, so a missing one can be waited for longer than without it. */
+ * more before their release, so a missing one can be waited for longer than without it. Only once the phone has
+ * answered: until then a gap is waited for REORDER_WAIT_MS, so with a phone that never does nothing changes. */
 #define RESEND_WAIT_MS 400
 #define RESEND_AGAIN_MS 80             /* asked for again after this long without an answer */
 #define RESEND_ASKS 4                  /* at most this often for one packet */
@@ -347,7 +348,9 @@ static void resend_take(struct ap_audio *a)
         if ((buf[1] & 0x7f) != RTCP_RESEND_REPLY || n < RTCP_HEADER_LEN + MIN_PACKET)
             continue;                  /* an answer without a packet: the phone no longer has it */
         if (a->resend_replies++ == 0) {
-            LOGI(TAG, "audio stream type=%d the phone sends lost packets again: %d bytes", a->type, n);
+            ap_reorder_set_wait(a->reorder, RESEND_WAIT_MS);
+            LOGI(TAG, "audio stream type=%d the phone sends lost packets again: %d bytes; a gap is waited for %d ms now",
+                 a->type, n, RESEND_WAIT_MS);
             cp_log_hex(CP_LOG_DEBUG, TAG, "audio resend reply", buf, (size_t)n, 32);
         }
         /* Only one that is still missing: a second answer, or one from before a pause, is not opened. */
@@ -532,8 +535,7 @@ struct ap_audio *ap_audio_open(struct ap_session *s, int type, const struct ap_p
     }
     if (a->fmt.codec != AIRPLAY_AUDIO_LPCM) {
         a->reorder = ap_reorder_new(a->hold ? &REORDER_TO_HOLD_OPS : &REORDER_OPS, a,
-                                    a->fmt.codec == AIRPLAY_AUDIO_OPUS ? REORDER_WAIT_OPUS_MS
-                                    : a->resend ? RESEND_WAIT_MS : REORDER_WAIT_MS);
+                                    a->fmt.codec == AIRPLAY_AUDIO_OPUS ? REORDER_WAIT_OPUS_MS : REORDER_WAIT_MS);
         if (!a->reorder)
             goto fail;
     }
@@ -546,8 +548,9 @@ struct ap_audio *ap_audio_open(struct ap_session *s, int type, const struct ap_p
          (unsigned long long)bits, a->fmt.latency_ms, (unsigned long long)connection_id, data_port,
          control_port);
     if (a->resend)
-        LOGI(TAG, "audio stream type=%d lost packets are asked for again at the phone's control port %d (waited for %d ms)",
-             type, (int)peer_control, RESEND_WAIT_MS);
+        LOGI(TAG, "audio stream type=%d lost packets are asked for again at the phone's control port %d (a gap is waited "
+                  "for %d ms, %d ms once the phone has answered)",
+             type, (int)peer_control, REORDER_WAIT_MS, RESEND_WAIT_MS);
     if (a->hold)
         LOGI(TAG, "audio stream type=%d playout hold: units go on at their RTP time, the first %u ms after it came "
                   "(latencyMs %d less the output's %u ms buffer), not as they come (over Wi-Fi: in bursts)",

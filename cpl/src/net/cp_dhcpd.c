@@ -218,13 +218,12 @@ static void dhcpd_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_
                 pbuf_take(q, rep, (u16_t)rlen);
                 udp_sendto_if(pcb, q, &dst, DHCP_CLIENT_PORT, d->netif);
                 pbuf_free(q);
-                LOGI(TAG, "sent DHCP %s (%u bytes, %s) for %02x:%02x:%02x:%02x:%02x:%02x -> %u.%u.%u.%u",
+                LOGI(TAG, "sent DHCP %s (%u bytes, %s) -> %u.%u.%u.%u",
                      rep[242] == DHCP_MSG_OFFER ? "OFFER"
                      : rep[242] == DHCP_MSG_ACK ? "ACK"
                                                 : "NAK",
-                     (unsigned)rlen, bcast ? "bcast" : "unicast", req[28], req[29], req[30],
-                     req[31], req[32], req[33], d->st.cfg.client_ip[0], d->st.cfg.client_ip[1],
-                     d->st.cfg.client_ip[2], d->st.cfg.client_ip[3]);
+                     (unsigned)rlen, bcast ? "bcast" : "unicast", d->st.cfg.client_ip[0],
+                     d->st.cfg.client_ip[1], d->st.cfg.client_ip[2], d->st.cfg.client_ip[3]);
             }
         }
     }

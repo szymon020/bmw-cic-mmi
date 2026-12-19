@@ -50,6 +50,7 @@ struct cp_net_eth {
     unsigned rx_logged, tx_logged;
     struct tcp_track rx_track, tx_track; /* the RX thread's, and lwIP's (under its core lock) */
     unsigned long rx_tcp, rx_tcp_ahead, rx_tcp_behind, tx_tcp, tx_tcp_again;
+    int acks_held; /* TCP data came in since the last flush (the RX thread's) */
 };
 
 static uint32_t be32(const uint8_t *p)
@@ -135,6 +136,38 @@ static int tcp_track_seg(struct tcp_track *tr, const uint8_t *f, size_t len)
     return r;
 }
 
+#define NS_LEN 78u       /* Ethernet, IPv6 and a Neighbor Solicitation without options */
+#define NS_SLLA_LEN 86u  /* with the sender's link-layer address */
+
+/* While an iPhone still checks its new address (Duplicate Address Detection, 1 to 2 s after it joins), it already uses
+ * it, and asks for ours without saying its own link-layer address, as RFC 4429 3.3 has it. lwIP's nd6_input drops such
+ * a solicitation, so the phone asks again when its address is checked, and AirPlay connects that much later. The
+ * Ethernet header has the address: the option is added from it, and lwIP answers. Returns 1 with the new frame in out;
+ * 0 if f is anything else. The checksum is carried on, not made anew: a damaged frame stays damaged. */
+static int ns_add_slla(const uint8_t *f, size_t len, uint8_t out[NS_SLLA_LEN])
+{
+    static const uint8_t any[16];
+    uint32_t sum;
+    if (len < NS_LEN || f[12] != 0x86u || f[13] != 0xddu || f[18] != 0 || f[19] != 24u || f[20] != 58u ||
+        f[21] != 255u || f[54] != 135u || f[55] != 0 || f[22] == 0xffu || (f[6] & 1u) || memcmp(f + 22, any, 16) == 0)
+        return 0;
+    memcpy(out, f, NS_LEN);
+    out[19] = 32u;
+    out[78] = 1u; /* source link-layer address, 8 bytes */
+    out[79] = 1u;
+    memcpy(out + 80, f + 6, 6);
+    /* RFC 1624: the pseudo header's length is 8 more, and the option comes in. */
+    sum = (uint32_t)(uint16_t)~((unsigned)f[56] << 8 | f[57]) + 8u;
+    for (size_t i = NS_LEN; i < NS_SLLA_LEN; i += 2)
+        sum += (uint32_t)out[i] << 8 | out[i + 1];
+    while (sum >> 16)
+        sum = (sum & 0xffffu) + (sum >> 16);
+    sum = ~sum & 0xffffu;
+    out[56] = (uint8_t)(sum >> 8);
+    out[57] = (uint8_t)sum;
+    return 1;
+}
+
 static void log_frame(unsigned *count, const char *dir, const uint8_t *f, size_t len)
 {
     unsigned type, proto, l4;
@@ -154,12 +187,8 @@ static void log_frame(unsigned *count, const char *dir, const uint8_t *f, size_t
         proto = f[23];
         l4 = 14u + (f[14] & 15u) * 4u;
     } else if (type == 0x86dd && len >= 54) {
-        ip6_addr_t a;
-        memset(&a, 0, sizeof(a));
-        memcpy(a.addr, f + 22, 16);
-        ip6addr_ntoa_r(&a, from, sizeof(from));
-        memcpy(a.addr, f + 38, 16);
-        ip6addr_ntoa_r(&a, to, sizeof(to));
+        snprintf(from, sizeof(from), "IPv6");
+        snprintf(to, sizeof(to), "IPv6");
         proto = f[20];
         l4 = 54;
     } else {
@@ -262,9 +291,7 @@ struct cp_net_eth *cp_net_eth_start(const struct cp_net_eth_cfg *cfg)
     }
     UNLOCK_TCPIP_CORE();
 
-    LOGI(TAG, "wireless netif up: mac %02x:%02x:%02x:%02x:%02x:%02x, ipv4 %s, ipv6 %s, mtu %u",
-         cfg->mac[0], cfg->mac[1], cfg->mac[2], cfg->mac[3], cfg->mac[4], cfg->mac[5], e->ipv4_text,
-         e->ipv6_text, (unsigned)e->netif.mtu);
+    LOGI(TAG, "wireless netif up: ipv4 %s, mtu %u", e->ipv4_text, (unsigned)e->netif.mtu);
     return e;
 }
 
@@ -304,6 +331,7 @@ void cp_net_eth_rx_batch(struct cp_net_eth *e, const uint8_t *const *frames, con
     if (!e || count == 0)
         return;
     for (i = 0; i < count; i++) {
+        unsigned long rx_tcp_before = e->rx_tcp;
         if (!frames[i] || lens[i] < 14 || lens[i] > ETH_MAX_FRAME)
             continue;
         log_frame(&e->rx_logged, "from the phone:", frames[i], lens[i]);
@@ -321,12 +349,21 @@ void cp_net_eth_rx_batch(struct cp_net_eth *e, const uint8_t *const *frames, con
         default:
             break;
         }
-        struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)lens[i], PBUF_POOL);
+        if (e->rx_tcp != rx_tcp_before)
+            e->acks_held = 1;
+        uint8_t ns[NS_SLLA_LEN];
+        const uint8_t *frame = frames[i];
+        size_t len = lens[i];
+        if (ns_add_slla(frame, len, ns)) {
+            frame = ns;
+            len = sizeof(ns);
+        }
+        struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
         if (!p) {
             e->rx_dropped++;
             continue;
         }
-        pbuf_take(p, frames[i], (u16_t)lens[i]);
+        pbuf_take(p, frame, (u16_t)len);
         q[nq++] = p;
         if (nq == 32) {
             LOCK_TCPIP_CORE();
@@ -352,10 +389,23 @@ void cp_net_eth_rx_batch(struct cp_net_eth *e, const uint8_t *const *frames, con
                 e->rx_frames++;
             }
         }
-        if (cp_net_quick_ack != CP_NET_ACK_LWIP)
-            flush_tcp_acks();
         UNLOCK_TCPIP_CORE();
     }
+}
+
+int cp_net_eth_acks_held(const struct cp_net_eth *e)
+{
+    return e && e->acks_held;
+}
+
+void cp_net_eth_flush_acks(struct cp_net_eth *e)
+{
+    if (!e || !e->acks_held)
+        return;
+    e->acks_held = 0;
+    LOCK_TCPIP_CORE();
+    flush_tcp_acks();
+    UNLOCK_TCPIP_CORE();
 }
 
 void cp_net_eth_rx(struct cp_net_eth *e, const uint8_t *frame, size_t len)

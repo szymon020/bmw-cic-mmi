@@ -39,6 +39,8 @@ void ap_reorder_put(struct ap_reorder *r, uint16_t seq, uint32_t timestamp, cons
 /* Gives up a gap that is old enough. Returns the ms until it must be called again (>= 1), or -1
  * while nothing is held. */
 int ap_reorder_poll(struct ap_reorder *r, uint64_t now_ns);
+/* Another wait_ms from now on, also for a gap that is there already. */
+void ap_reorder_set_wait(struct ap_reorder *r, unsigned wait_ms);
 /* For asking the sender again: the first run of packets that are missing before a held one, were asked
  * for fewer than max_asks times and not within the last again_ms. Marks them as asked for and returns how
  * many there are from *seq on, or 0. Call it until it returns 0. */

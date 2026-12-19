@@ -9,8 +9,8 @@ are AAPlugin's code with our changes, in cpl/src/dsp/, built here and installed 
 From aa/ only mbed TLS (default MBEDTLS_DIR) and the encoder for copie_scr.sh (aa/tools/encdec_sh.py)
 are used.
 
-Modelled on aa/tools/build.py (AAPlugin's) and uses the same toolchain: only the GNU ntosh-* tools
-of QNX Momentics 6.3.0 SP3 (gcc 3.3.5), no qcc, no license check.
+Modelled on aa/tools/build.py (AAPlugin's) and uses the same toolchain: the GNU ntosh-* tools
+of QNX Momentics 6.3.0 SP3 (gcc 3.3.5).
 
 Requirements:
   * QNX_HOST / QNX_TARGET of the QNX Momentics 6.3.0 SP3 SH4 toolchain
@@ -32,7 +32,6 @@ Result: DIR/usb/                    copy its contents to the root of a FAT32 USB
           VERSION                   CPL_VERSION (cpl/src/cic/cpl_paths.h, YYYY.M.D)
         DIR/cic_cpl-<version>.zip   release zip (stick without MFI/)
         DIR/cic_cpl-recovery.zip    standalone CarPlay uninstall/recovery stick
-        DIR/cic_cpl-fs0.zip         read-only /dev/fs0 extractor stick (extract HmiMain + dvd_dm642.bin with extract_fs0.py)
 """
 import argparse
 import hashlib
@@ -84,19 +83,19 @@ def third_party_sources(lib):
     return srcs
 
 
-def patched_tree(b, lib, patch):
-    """A copy of the submodule third_party/<lib> under the build directory with patches/<patch> applied; the submodule is
-    never modified. Every context and removed line must be where the patch says it is."""
+def patched_tree(b, lib, *patches):
+    """A copy of the submodule third_party/<lib> under the build directory with these files of patches/ applied, one after
+    the other; the submodule is never modified. Every context and removed line must be where the patch says it is."""
     src, dst = ROOT / 'third_party' / lib, b / 'patched' / lib
     third_party_sources(lib)   # stops here if the submodule is not checked out
-    text = (ROOT / 'patches' / patch).read_text(encoding='latin-1')
     files, name, at = {}, None, 0
-    for line in text.splitlines():
+    for patch, line in ((p, l) for p in patches for l in (ROOT / 'patches' / p).read_text(encoding='latin-1').splitlines()):
         if line.startswith('--- '):
             old = line[4:].split('\t')[0]
         elif line.startswith('+++ '):
             name = line[4:].split('\t')[0][2:]
-            files[name] = [[] if old == '/dev/null' else
+            f = files.get(name)
+            files[name] = [f[1] + f[0][f[2]:] if f else [] if old == '/dev/null' else
                            (src / name).read_text(encoding='latin-1').splitlines(), [], 0]   # old lines, new lines, read
         elif line.startswith('@@ '):
             at = int(re.match(r'@@ -(\d+)', line)[1]) - 1
@@ -320,20 +319,23 @@ def build_libcicplay(t, b, mbedtls):
     # instructions of its fixed-point build.
     # -O2 with inlining: decoded for every 21 ms of media; not -fomit-frame-pointer, with which this gcc can use wrong
     # stack slots. NDEBUG: an assert would take HmiMain down.
-    faad = patched_tree(b, 'faad2', 'faad2-2.11.4-aac-eld.patch')
+    # The second patch has its filterbank, Huffman decoding, dequantisation and 16 bit output done by src/cic/aac_fb.c and
+    # aac_spectrum.c, with SH4 assembly below.
+    faad = patched_tree(b, 'faad2', 'faad2-2.11.4-aac-eld.patch', 'faad2-2.11.4-sh4.patch')
     faad_srcs = [faad / f.relative_to(ROOT / 'third_party/faad2') for f in third_party_sources('faad2')]
     objs += compile_all(t, faad_srcs, b / 'obj/faad2',
                         ['-std=gnu99', '-m4', '-ml', '-D_QNX_SOURCE', '-fPIC', '-O2',
                          '-finline-functions', '-finline-limit=2000', '-Wall', '-Wno-unused-function',
                          '-DLC_ONLY_DECODER', '-DELD_DEC', '-DDISABLE_SBR', '-DHAVE_INTTYPES_H=1', '-DHAVE_STRING_H=1',
                          '-DNDEBUG', '-DPACKAGE_VERSION="2.11.4"', '-I' + rel(faad / 'include'),
-                         '-I' + rel(faad / 'libfaad')],
-                        deps=sorted((faad / 'libfaad').glob('*.h')))
+                         '-I' + rel(faad / 'libfaad'), '-I' + rel(SRC / 'cic')],
+                        deps=sorted((faad / 'libfaad').glob('*.h')) + [SRC / 'cic/aac_fb.h', SRC / 'cic/aac_spectrum.h'])
     # libopus (decoder and encoder, mono voice) in fixed point: deterministic and byte-for-byte
-    # reproducible against a host build. The float build takes about a fifth fewer instructions, but
-    # more stack and heap, and has no exact reference. Never -fomit-frame-pointer: silk_burg_modified_c
+    # reproducible against a host build. The float build takes more stack and heap and has no exact
+    # reference. Never -fomit-frame-pointer: silk_burg_modified_c
     # then writes through a wrong pointer. HAVE_LRINTF only silences a #warning. Its asserts are off
-    # unless ENABLE_ASSERTIONS.
+    # unless ENABLE_ASSERTIONS. OPUS_SH4_ASM: the SH-4 assembly in celt/sh4 and silk/sh4, the same
+    # output bit for bit in about 35 % fewer instructions.
     opus = ROOT / 'third_party/opus'
     opus_srcs = []
     for d in ('src', 'celt', 'silk', 'silk/fixed'):
@@ -341,8 +343,10 @@ def build_libcicplay(t, b, mbedtls):
     objs += compile_all(t, opus_srcs, b / 'obj/opus',
                         ['-std=gnu99', '-m4', '-ml', '-D_QNX_SOURCE', '-fPIC', '-O2', '-Wall', '-DOPUS_BUILD',
                          '-DFIXED_POINT', '-DDISABLE_FLOAT_API', '-DVAR_ARRAYS', '-DHAVE_LRINTF',
-                         '-DPACKAGE_VERSION="1.5.2"']
+                         '-DPACKAGE_VERSION="1.5.2"', '-DOPUS_SH4_ASM']
                         + ['-I' + rel(opus / d) for d in ('', 'include', 'celt', 'silk', 'silk/fixed')])
+    objs += compile_all(t, [opus / 'celt/sh4/celt_sh4.S', opus / 'silk/sh4/silk_sh4.S'], b / 'obj/opus',
+                        ['-m4', '-ml', '-fPIC'])
     lib_flags = ['-std=gnu99', '-I' + rel(SRC / 'common'), '-I' + rel(SRC),
                  '-I' + rel(ROOT / 'third_party/monocypher/src'), '-I' + rel(ROOT / 'third_party/monocypher/src/optional'),
                  '-I' + rel(faad / 'include'),
@@ -372,6 +376,9 @@ def build_libcicplay(t, b, mbedtls):
     if r.returncode != 0:
         raise SystemExit(f'SH4 ChaCha/Poly verification failed:\n{r.stdout}{r.stderr}')
     objs += asm_objs
+    # AAC and the echo canceller: leaf functions, PIC, no relocations.
+    objs += compile_all(t, [SRC / 'cic' / f for f in ('aac_fb_sh4.S', 'aac_spectrum_sh4.S', 'aec_fast_sh4.S')],
+                        b / 'obj/cicplay', ['-m4', '-ml', '-fPIC'])
     hmi_o = b / 'obj/cicplay/plugin_cpl_hmi.o'
     t.run('ntosh-g++-3.3.5', ['-m4', '-ml', '-D_QNX_SOURCE', '-fPIC', '-Os', '-fno-exceptions', '-fno-rtti',
                               '-I' + rel(SRC / 'cic'), '-I' + rel(SRC / 'plugin'),
@@ -584,13 +591,6 @@ def main():
         z.write(rec_dir / 'copie_scr.sh', 'copie_scr.sh')
         z.write(ROOT / 'LICENSE', 'LICENSE')
     print(f'recovery zip: {rec_zip}')
-
-    # Standalone read-only /dev/fs0 extractor stick (copie_scr.sh + CICTOOLS/dspload + licences).
-    sys.path.insert(0, str(ROOT / 'tools'))
-    from build_fs0_stick import stage_fs0_stick  # noqa: E402
-    fs0_usb, fs0_zip, _ = stage_fs0_stick(out / 'fs0', dspload=files['dspload'], zip_path=out / 'cic_cpl-fs0.zip')
-    check_no_host_paths(fs0_usb, out)
-    print(f'fs0 extractor zip: {fs0_zip}')
 
 
 if __name__ == '__main__':

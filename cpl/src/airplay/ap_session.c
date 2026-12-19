@@ -194,7 +194,7 @@ static void event_message(struct ap_session *s, const struct ap_rtsp_msg *msg)
     }
     const char *cseq = ap_rtsp_header(msg, "cseq");
     LOGW(TAG, "event rx request %s %s cseq=%s body=%zu: not handled, answering 200", msg->method,
-         msg->path, cseq ? cseq : "-", msg->body_len);
+         ap_rtsp_log_path(msg), cseq ? cseq : "-", msg->body_len);
     struct ap_pl *pl = ap_bplist_decode(msg->body, msg->body_len);
     if (pl)
         log_plist(CP_LOG_WARN, "event rx request body", pl);
@@ -216,7 +216,6 @@ static void *event_main(void *arg)
 {
     struct ap_session *s = arg;
     struct ap_addr peer;
-    char text[72];
     uint8_t read_key[32], write_key[32];
     uint8_t chunk[READ_CHUNK];
     struct ap_buf sealed = {0}, plain = {0};
@@ -227,8 +226,7 @@ static void *event_main(void *arg)
     if (fd < 0)
         return NULL;
     ap_net_tcp_tune(fd);
-    ap_addr_text(&peer, text, sizeof(text));
-    LOGI(TAG, "event connection accepted from %s", text);
+    LOGI(TAG, "event connection accepted");
 
     /* Named from the phone's side: it reads what we encrypt with "Write". */
     ap_hkdf(s->pair_verify.shared, 32, "Events-Salt", "Events-Read-Encryption-Key", read_key, 32);
@@ -491,16 +489,13 @@ static struct ap_pl *setup_session(struct ap_session *s, const struct ap_pl *req
                                         "keepAliveLowPower", "features",   NULL};
     struct airplay_server *server = s->server;
     const char *bind = server->cfg.listen_address;
-    const char *name = ap_pl_get_str(req, "name"), *device = ap_pl_get_str(req, "deviceID");
-    const char *mac = ap_pl_get_str(req, "macAddress"), *model = ap_pl_get_str(req, "model");
+    const char *model = ap_pl_get_str(req, "model");
     const char *os = ap_pl_get_str(req, "osVersion"), *src = ap_pl_get_str(req, "sourceVersion");
     uint64_t timing_port = 0, low_power = 0;
     const struct ap_pl *lp = ap_pl_get(req, "keepAliveLowPower");
 
-    LOGI(TAG, "SETUP session: phone name=\"%s\" deviceID=%s macAddress=%s model=%s osVersion=%s "
-              "sourceVersion=%s",
-         name ? name : "", device ? device : "", mac ? mac : "", model ? model : "", os ? os : "",
-         src ? src : "");
+    LOGI(TAG, "SETUP session: phone model=%s osVersion=%s sourceVersion=%s", model ? model : "",
+         os ? os : "", src ? src : "");
     warn_unused_keys(req, known, "SETUP session");
 
     ap_pl_get_uint(req, "timingPort", &timing_port);
@@ -722,11 +717,11 @@ static int handle_info(struct ap_session *s, const struct ap_rtsp_msg *req, stru
     size_t out_len = 0;
     int rc = ap_bplist_encode(info, &out, &out_len);
     LOGI(TAG,
-         "/info features=0x%llx display=%dx%d cluster=%dx%d deviceID=%s sourceVersion=%s "
+         "/info features=0x%llx display=%dx%d cluster=%dx%d sourceVersion=%s "
          "plist=%zu bytes",
          (unsigned long long)ap_info_features(&server->cfg), server->cfg.width_px,
          server->cfg.height_px, server->cfg.cluster_width_px, server->cfg.cluster_height_px,
-         server->device_id, server->cfg.source_version, out_len);
+         server->cfg.source_version, out_len);
     log_plist(CP_LOG_DEBUG, "/info response", info);
     ap_pl_free(info);
     if (rc != 0)
@@ -783,10 +778,10 @@ static int handle_buffered(struct ap_session *s, const struct ap_rtsp_msg *req, 
 
 static void warn_unhandled(const struct ap_rtsp_msg *req)
 {
-    LOGW(TAG, "request not handled, answering 200: %s %s %s body=%zu", req->method, req->path,
+    LOGW(TAG, "request not handled, answering 200: %s %s %s body=%zu", req->method, ap_rtsp_log_path(req),
          req->protocol, req->body_len);
     for (int i = 0; i < req->nheaders; i++)
-        LOGW(TAG, "  header %s: %s", req->headers[i].name, req->headers[i].value);
+        LOGW(TAG, "  header %s", req->headers[i].name);
     struct ap_pl *pl = ap_bplist_decode(req->body, req->body_len);
     if (pl)
         log_plist(CP_LOG_WARN, "  body", pl);
@@ -815,7 +810,7 @@ static int handle(struct ap_session *s, const struct ap_rtsp_msg *req, struct ap
         return 200;
     }
     if (strcmp(req->method, "RECORD") == 0) {
-        LOGI(TAG, "RECORD: session active controller=%s", s->pair_verify.controller_id);
+        LOGI(TAG, "RECORD: session active");
         pthread_mutex_lock(&server->lock);
         server->active = s;
         pthread_mutex_unlock(&server->lock);
@@ -907,6 +902,7 @@ static void session_cleanup(struct ap_session *s)
     ap_ntp_close(s->ntp);
     s->ntp = NULL;
     ap_pair_setup_reset(&s->pair_setup);
+    ap_srp_ahead_prepare(server); /* for the next connection */
     ap_net_close(s->fd);
     ap_server_state(server, AIRPLAY_STATE_DISCONNECTED);
 }
@@ -961,7 +957,7 @@ static void *control_main(void *arg)
             /* Feedback (every 2 s) and commands would drown everything else. */
             bool chatty = ends_with(req.path, "/feedback") || ends_with(req.path, "/command");
             enum cp_log_level level = chatty ? CP_LOG_DEBUG : CP_LOG_INFO;
-            cp_log(level, TAG, "rx %s %s cseq=%s body=%zu", req.method, req.path,
+            cp_log(level, TAG, "rx %s %s cseq=%s body=%zu", req.method, ap_rtsp_log_path(&req),
                    cseq ? cseq : "-", req.body_len);
             cp_log_hex(CP_LOG_TRACE, TAG, "rx body", req.body, req.body_len, 512);
 
@@ -1039,7 +1035,6 @@ struct ap_session *ap_session_start(struct airplay_server *server, int id, int f
     s->fd = fd;
     s->peer = *peer;
     s->ev_listen_fd = s->ev_fd = s->keepalive_fd = -1;
-    ap_addr_text(peer, s->peer_text, sizeof(s->peer_text));
     pthread_mutex_init(&s->ev_lock, NULL);
     ap_net_tcp_tune(fd);
     if (pthread_create(&s->thread, NULL, control_main, s) != 0) {

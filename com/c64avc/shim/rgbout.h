@@ -65,13 +65,6 @@ enum { RGBOUT_OK = 0, RGBOUT_E_HOSTBLOCK = 1, RGBOUT_E_FMT = 2, RGBOUT_E_GEOMETR
 /* L2 (the shim's memTab 4, vdd's Scratch pool, ours during the process call): RGBOUT_IO_BYTES after the
  * L2 code for the mailbox blocks the DSP reads (host block, twice) and the QDMA completion words. */
 #define RGBOUT_IO_BYTES    256u
-/* Host block +0x34 flags: 0 = defaults */
-#define RGBOUT_HF_NO_QDMA  0x1u          /* convert into the SDRAM staging frame through the cache */
-#define RGBOUT_HF_NO_ROWS  0x8u          /* disable row-wise conversion during decode (rgbout_rows) */
-#define RGBOUT_HF_NO_YIELD 0x2u          /* never hand vdd's Scratch pool on inside a call (shim.c) */
-#define RGBOUT_HF_L2_PART  0x100u        /* copy back only the blocks of the L2 code that differ (shim.c l2_ensure) */
-#define RGBOUT_HF_YIELD_24 0x200u        /* hand the pool on after 24 ms of holding it instead of 12 (shim.c row_hook) */
-#define RGBOUT_HF_SEGT     0x400u        /* measuring build (PCIM_SEG_TIMING) only: run the segment tests; without it nothing differs */
 /* The conversion: rows go into two RGBOUT_QDMA_ROWS-row strips in L2 (the L2 code area: the
  * get-picture call may overwrite it, the next decode call copies the code back) and QDMA copies each strip to
  * the staging frame while the next one converts, so the converter's writes never miss into cacheable SDRAM
@@ -98,33 +91,6 @@ enum { RGBOUT_OK = 0, RGBOUT_E_HOSTBLOCK = 1, RGBOUT_E_FMT = 2, RGBOUT_E_GEOMETR
 #define RGBOUT_JOB_WAIT_MS 120u          /* wait for the previous transfer (one job at a time), with nothing else to decode */
 #define RGBOUT_ACK_WAIT_MS 50u           /* wait for the host's ack of the picture before the previous one, likewise; then a drop */
 #define RGBOUT_IDLE_STEP_MS 4u           /* ... looking at the host's `sent` this often while the transfer runs */
-
-/* Early rows (default off: RGBOUT_EARLY 0 builds exactly the code without them). Finished rows of a long picture
- * are converted and written into the BACK buffer while the rest of it decodes; the flip stays at the end
- * (done_seq). Only for a decode call of >= RGBOUT_EARLY_MIN_BYTES, only at the row hook's pool hand-overs (the L2
- * code has to be copied back there anyway), only once the previous picture's transfer ended and the host has acked
- * the one before it. Rows written early count as dirty in their buffer until the picture is queued, so a picture that is skipped,
- * refused, in error or never fetched leaves nothing to undo. Off at run time: RGBOUT_HF_NO_EARLY, and with
- * RGBOUT_HF_NO_QDMA (no strips) or RGBOUT_HF_NO_YIELD (no hand-overs). */
-#ifndef RGBOUT_EARLY
-#define RGBOUT_EARLY       0
-#endif
-#define RGBOUT_HF_NO_EARLY 0x4u
-#define RGBOUT_EARLY_MIN_BYTES 30000u
-#define RGBOUT_EARLY_QUADS 12u           /* a batch is at least 3 MB rows (quads of 4 picture rows) */
-#define RGBOUT_EARLY_ACK_MS 17u          /* start this long after the ack was first seen: one vsync at 60 Hz, because
-                                          * whether lmgrUpdateVfb returns only after the flip took effect is not known */
-#if RGBOUT_EARLY
-/* before every decode call (dec_call): what the last one left is dropped; on: rows of this call's picture
- * may be written early. m: the matrix get-picture will use. */
-void rgbout_early_begin(int on, const yuvpack_stream_t *m);
-/* the row hook, right after a hand-over (the L2 code area may be overwritten: the caller runs l2_ensure next). e:
- * avcd_early's answer (NULL: -1). The finished rows are compared with the staging frame like get-picture's (scr:
- * four strips, 4 x RGBOUT_QDMA_ROWS rows). */
-void rgbout_early_rows(const avcd_early_t *e, uint8_t *io, uint32_t io_bytes, uint8_t *scr, uint32_t scr_bytes);
-/* after the decode call (after rgbout_decoded). good: one whole picture decoded without error and output */
-void rgbout_early_end(const avcd_out_t *o, int good);
-#endif
 
 /* Rows converted during the decode (c64avc's row callback, rgbout.c "rows converted during the decode").
  * rgbout_row_begin: before every decode call; on: its pictures may be converted so, m: the colour get-picture will
@@ -181,8 +147,6 @@ void rgbout_pump(uint8_t *io, uint32_t io_bytes);
  * back (the L2 contents are then unknown). NULL: no hand-over. */
 typedef void (*rgbout_pool_fn)(int take);
 void rgbout_set_pool_fn(rgbout_pool_fn f);
-/* +0x34 of the newest host block of this session (RGBOUT_HF_*), 0 before one */
-uint32_t rgbout_host_flags(void);
 
 /* The decoder instance goes away (algFree, task context, outside process): a transfer still running is
  * stopped between two segments and the DSP block's state set to 0. */
@@ -205,12 +169,6 @@ typedef struct rgbout_stats {
     /* rows converted during the decode: pictures committed from them, pictures whose rows were given up, strips
      * read from a staging frame to compare */
     uint32_t row_pics, row_drops, row_reads;
-#if RGBOUT_EARLY
-    /* early rows: pictures begun, queued with early rows, thrown away (skip, error, stop, not fetched), batches,
-     * picture rows written early, of those thrown away, errors of early transfers, outputs while behind because
-     * half of the picture was there already */
-    uint32_t e_begun, e_used, e_dropped, e_jobs, e_rows, e_rows_lost, e_errs, e_sunk;
-#endif
 } rgbout_stats_t;
 extern rgbout_stats_t rgbout_stats;
 #ifndef _TMS320C6X

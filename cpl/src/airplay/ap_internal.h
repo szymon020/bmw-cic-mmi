@@ -43,6 +43,16 @@ struct ap_pairing {
     uint8_t public_key[32];
 };
 
+/* Pair-setup's first half (SRP's salt, verifier, b and B), computed before a phone asks for it. */
+struct ap_srp_ahead {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    pthread_t thread;
+    bool started; /* thread to be joined */
+    bool busy;    /* it is computing */
+    struct ap_srp *srp;
+};
+
 struct airplay_server {
     struct airplay_config cfg; /* strings are owned copies */
     struct airplay_callbacks cb;
@@ -54,6 +64,8 @@ struct airplay_server {
     char pairing_id[40];
     char device_id[18];
     char bt_address[18];
+
+    struct ap_srp_ahead srp_ahead;
 
     pthread_mutex_t pair_lock;
     struct ap_pairing pairings[AP_MAX_PAIRINGS];
@@ -114,7 +126,6 @@ struct ap_session {
     int id;
     int fd;
     struct ap_addr peer;
-    char peer_text[72];
     pthread_t thread;
     atomic_bool closed; /* asked to stop */
     atomic_bool done;   /* control thread finished; safe to join and free */
@@ -164,6 +175,11 @@ void ap_pair_verify_handle(struct ap_session *s, const uint8_t *body, size_t len
 /* Returns -1 for a malformed request (400). */
 int ap_auth_setup_handle(struct cp_mfi *mfi, const uint8_t *body, size_t len, struct ap_buf *out);
 void ap_pair_setup_reset(struct ap_pair_setup *ps);
+/* The SRP state for the next pair-setup, computed in the background. init and free bracket the rest; prepare starts
+ * the computation if there is none yet, and returns at once. Each state is handed out once. */
+void ap_srp_ahead_init(struct airplay_server *server);
+void ap_srp_ahead_prepare(struct airplay_server *server);
+void ap_srp_ahead_free(struct airplay_server *server);
 
 /* ---- ap_info.c ---- */
 uint64_t ap_info_features(const struct airplay_config *cfg);

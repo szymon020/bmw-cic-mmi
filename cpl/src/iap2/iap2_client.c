@@ -501,7 +501,7 @@ static struct outcome control_loop(struct link_run *run)
             }
             LOGI(run->tag,
                  "iap2 rx=0x4e0e device-transport-identifier bluetooth=%s usb=%s; resending 0x5703",
-                 bluetooth[0] ? bluetooth : "none", usb[0] ? usb : "none");
+                 bluetooth[0] ? "given" : "none", usb[0] ? "given" : "none");
             transport_notified = 1;
             /* The phone normally sends 0x4300 right after this message, but can
              * omit it after joining Wi-Fi and wait. Arm a fallback timer to send
@@ -845,9 +845,9 @@ struct iap2_client *iap2_wireless_start(struct cp_stream *bt,
     int timeout = config->control_timeout_ms;
     LOGI("iap2-bt",
          "wireless Bluetooth iAP2 bootstrap starting ssid=%s channel=%d security=%d addresses=%zu "
-         "port=%d deviceId=%s sourceVersion=%s",
+         "port=%d sourceVersion=%s",
          c->config.ssid, c->config.channel, (int)c->config.security, c->config.ip_address_count,
-         c->config.airplay_port, c->config.device_id, c->config.source_version);
+         c->config.airplay_port, c->config.source_version);
 
     /* The control thread may fire callbacks straight away, so the run must be
      * reachable through the client before it starts: hold the lock across. */
@@ -890,10 +890,8 @@ struct iap2_client *iap2_wired_start(struct cp_stream *carkit, const struct iap2
     }
     const struct iap2_wired_config *w = &c->wired_config;
     LOGI("iap2-usb",
-         "wired iAP2 runtime control starting addresses=%zu first=%s port=%d deviceId=%s "
-         "sourceVersion=%s location=%s",
-         w->ip_address_count, w->ip_addresses[0], w->airplay_port,
-         w->device_id ? w->device_id : "none", w->source_version, w->location ? "true" : "false");
+         "wired iAP2 runtime control starting addresses=%zu port=%d sourceVersion=%s location=%s",
+         w->ip_address_count, w->airplay_port, w->source_version, w->location ? "true" : "false");
 
     /* As in iap2_wireless_start: reachable before its thread runs. DiPlay
      * gives the wired link no time limit. */

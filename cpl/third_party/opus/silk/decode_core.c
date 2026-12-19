@@ -1,3 +1,4 @@
+/* Modified for the CIC, not upstream libopus: the parts under OPUS_SH4_ASM (NOTICE, 6.). */
 /***********************************************************************
 Copyright (c) 2006-2011, Skype Limited. All rights reserved.
 Redistribution and use in source and binary forms, with or without
@@ -30,6 +31,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #endif
 
 #include "main.h"
+#if defined(OPUS_SH4_ASM)
+#include "sh4/silk_sh4.h"
+#endif
 #include "stack_alloc.h"
 
 /**********************************************************/
@@ -194,6 +198,17 @@ void silk_decode_core(
             pres_Q14 = pexc_Q14;
         }
 
+#if defined(OPUS_SH4_ASM)
+        {
+            opus_int32 A_Q28_rev[ MAX_LPC_ORDER ];
+            for( i = 0; i < psDec->LPC_order; i++ ) {
+                A_Q28_rev[ i ] = silk_LSHIFT( (opus_int32)A_Q12[ psDec->LPC_order - 1 - i ], 16 );
+            }
+            silk_sh4_lpc_synthesis( &sLPC_Q14[ MAX_LPC_ORDER ], pres_Q14, pxq, A_Q28_rev, psDec->LPC_order, psDec->subfr_length, Gain_Q10 );
+            (void)A_Q12_tmp;
+            (void)LPC_pred_Q10;
+        }
+#else
         for( i = 0; i < psDec->subfr_length; i++ ) {
             /* Short-term prediction */
             celt_assert( psDec->LPC_order == 10 || psDec->LPC_order == 16 );
@@ -224,6 +239,7 @@ void silk_decode_core(
             /* Scale with gain */
             pxq[ i ] = (opus_int16)silk_SAT16( silk_RSHIFT_ROUND( silk_SMULWW( sLPC_Q14[ MAX_LPC_ORDER + i ], Gain_Q10 ), 8 ) );
         }
+#endif
 
         /* Update LPC filter state */
         silk_memcpy( sLPC_Q14, &sLPC_Q14[ psDec->subfr_length ], MAX_LPC_ORDER * sizeof( opus_int32 ) );

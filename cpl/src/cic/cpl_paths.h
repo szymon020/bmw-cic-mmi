@@ -11,16 +11,10 @@
  * CPPlugin), sent to the phone as the accessory's firmware version, written to
  * the stick's VERSION by cpl/tools/build.py (the installer's first line). Set
  * it for every stick. */
-#define CPL_VERSION "2026.12.15"
+#define CPL_VERSION "2026.12.16"
 #define CPL_DIR                                                                \
   "/mnt/hbdebug/cpl" /* HDD: binaries + MFi identity (installer) */
 #define CPL_LOGS_ON CPL_DIR "/logs.on" /* exists = logging enabled */
-#define CPL_DUMP_ON                                                            \
-  CPL_DIR "/dump.on" /* exists (with logs.on) = dump H.264 stream to           \
-                        carplay.h264 */
-#define CPL_PROCS_ON                                                           \
-  CPL_DIR "/procs.on" /* exists (with logs.on) = cicaalive logs per-process    \
-                         /proc CPU */
 #define CPL_LOGDIR CPL_DIR "/logs" /* log files (only when enabled) */
 #define CPL_LIB CPL_DIR "/libcicplay.so"
 #define CPL_MFI_DIR CPL_DIR "/mfi" /* certificate.p7b + identity.pk8 */
@@ -40,24 +34,13 @@
 #define CPL_AUXSRC CPL_DIR "/auxsrc"
 #define CPL_AUXSRC_STATE "/dev/shmem/cpl.auxsrc"
 #define CPL_NOSVS_ON CPL_DIR "/nosvs.on"
-/* Made by hand: exists = the car's microphone goes to the phone without echo
- * cancelling (src/cic/aec.h). */
-#define CPL_AEC_OFF CPL_DIR "/aec.off"
 /* The echo canceller's filter length in its frames of 8 ms (libsse
- * sse_AECFiltLen, 2..64); without it CPL_AEC_FILT. libsse's own default is 6
- * (~48 ms of echo), which is too short for the cabin echo tail on
- * B1107-501-1121A; 16 covers 128 ms. */
-#define CPL_AEC_FILT_TXT CPL_DIR "/aecfilt.txt"
+ * sse_AECFiltLen, 2..64). libsse's own default is 6 (~48 ms of echo), which is
+ * too short for the cabin echo tail on B1107-501-1121A; 16 covers 128 ms. If
+ * libsse refuses it, its own length is used. */
 #define CPL_AEC_FILT 16
-/* Put there by the stick (CPLSET + switches.list), never by the build: exists =
- * the next call is recorded for the echo canceller's analysis (raw mic,
- * reference, canceller output: CPL_LOGDIR/aecrec-<n>.wav, at most 90 s), then
- * this file is deleted. The recording holds both sides of the call. */
-#define CPL_AEC_REC_ON CPL_DIR "/aecrec.on"
-/* Also the stick's, never the build's: exists = every call is recorded like
- * that (the file is kept), until a stick without it is plugged in (an ordinary
- * switch: the installer removes it). At most 8 recordings wait on the CIC. */
-#define CPL_AEC_REC_ALL CPL_DIR "/aecrec.all"
+/* Written by libcicplay: the CIC's libsse.so with its costly functions replaced (src/cic/aec_sse_fast.h). */
+#define CPL_AEC_LIB CPL_DIR "/libsse_fast.so"
 /* Written by libcicplay, not the stick: where the echo was (ms after the
  * reference) early in the last call that found it, so the first call after a
  * restart starts there (voice_qnx.c echo_load). Kept with the AirPlay state,
@@ -65,76 +48,76 @@
 #define CPL_ECHO_MS_TXT CPL_STATE_DIR "/echo_ms.txt"
 /* Display lead passed to cicaalive ("vlead=N"): how long after its ring arrival
  * a picture is due. 150 ms covers slow P pictures (typical decode 43-49 ms,
- * peaks up to ~150 ms); later pictures are shown as soon as decoded. The file
- * holds a number of ms (0..2000, 0 = every picture when decoded); without it
- * CPL_VLEAD_MS. */
-#define CPL_VLEAD_TXT CPL_DIR "/vlead_ms.txt"
+ * peaks up to ~150 ms); later pictures are shown as soon as decoded. */
 #define CPL_VLEAD_MS 150
 /* DSP debug level passed to cicaalive ("dbglvl=N") after its clock phase. With
- * the DSP clock block (clkblk=1) cicaalive takes the clock from the block and
+ * the DSP clock block cicaalive takes the clock from the block and
  * keeps this level while the block drives the clock; without the block it
- * raises it to at least 80 (the ref lines then keep the clock). Default is 10
- * (with logs.on + no dbglvl.txt, CPPlugin also passes dbgburst=60/2 for
- * periodic 2 s level-80 checks). The file holds a number 1..99; without it
- * CPL_DBGLVL. */
-#define CPL_DBGLVL_TXT CPL_DIR "/dbglvl.txt"
+ * raises it to at least 80 (the ref lines then keep the clock). With logs.on,
+ * CPPlugin also passes dbgburst=60/2 for periodic 2 s level-80 checks. */
 #define CPL_DBGLVL 10
-/* cicaalive's CarPlay pacing. Each file holds a number; 0 disables that limit;
- * without it the default applies.
- *  - vflow_kb.txt (300..950): KB of video sent to the DSP and not yet decoded
- *    (or shown, if that comes first); above it pictures wait in the host ring
- *    so the DSP's 1 MiB video ring never fills;
- *  - rtprio.txt (11..20): priority of cicaalive's main loop and of libdspipc's
- *    threads (above HmiMain's threads at 9..12). */
-#define CPL_VFLOW_TXT CPL_DIR "/vflow_kb.txt"
+/* cicaalive's CarPlay pacing, passed to it at each start.
+ *  - CPL_VFLOW_KB: KB of video sent to the DSP and not yet decoded (or shown,
+ *    if that comes first); above it pictures wait in the host ring so the DSP's
+ *    1 MiB video ring never fills;
+ *  - CPL_VPICS: pictures sent to the DSP and not yet decoded (the RGB block's
+ *    decoded count; or shown, if that comes first); above it they wait in the
+ *    host ring, and when they have waited 400 ms a key frame is asked for and
+ *    everything before it dropped;
+ *  - CPL_RTPRIO: priority of cicaalive's main loop and of libdspipc's threads
+ *    (above HmiMain's threads at 9..12). */
 #define CPL_VFLOW_KB 600
-/*  - vpics.txt (2..32): pictures sent to the DSP and not yet decoded (the RGB
- *    block's decoded count; or shown, if that comes first); above it they wait
- *    in the host ring, and when they have waited 400 ms a key frame is asked
- *    for and everything before it dropped. */
-#define CPL_VPICS_TXT CPL_DIR "/vpics.txt"
 #define CPL_VPICS 4
-#define CPL_RTPRIO_TXT CPL_DIR "/rtprio.txt"
 #define CPL_RTPRIO 13
-/* DSP flags for the RGB route (host block +0x34):
- * a sum of 1 = convert through the cache (no L2 strips + QDMA), 2 = never hand
- * vdd's Scratch pool on inside a decode call, 4 = no early rows, 8 = no row
- * conversion during decode, 0x100 = copy back only the blocks of the L2 code
- * that differ, 0x200 = hand the pool on after 24 ms instead of 12, 0x400 = PCI
- * segment test pictures. Without the file 0 uses the defaults (L2 strips + QDMA
- * and pool hand-over enabled). Read at each stream session; anything else is
- * refused (logged) and 0 is used. */
-#define CPL_DSPFLAGS_TXT CPL_DIR "/dspflags.txt"
-/* Exists = finished rows of a long picture are converted and sent while the
- * rest decodes; without it libcicplay sets flag 4 and the DSP waits for the
- * whole picture. Read at each stream session. */
-#define CPL_EARLY_ON CPL_DIR "/early.on"
-
-/* Made by hand: libcicplay leaves the DSP clock block's control off (enable 0,
- * no offer to cicaalive), so cicaalive runs on the debug lines alone. */
-#ifndef CPL_CLKBLK_OFF
-#define CPL_CLKBLK_OFF CPL_DIR "/clkblk.off"
-#endif
 
 /* Auto-open (start CarPlay when an iPhone is plugged in). On unless
  * CPL_AUTO_OFF exists. CPL_AUTO_MARK exists only while an automatic start is
  * in progress (created and fsync'ed before it, removed once the picture has
- * been on for CPL_AUTO_OK_MS or the session has ended); if the plugin finds it
- * when it arms, a crash happened during an automatic start and auto-open stays
- * off until Auto-open is set to On. */
+ * been on for CPL_AUTO_OK_MS or the session has ended). If the plugin finds it
+ * at the next CIC start, the automatic start was cut short: by a crash, or by
+ * the CIC being switched off. The first one is tried again (CPL_AUTO_RETRY takes
+ * the marker's place until an automatic start finishes). A second in a row, or a
+ * new CPL_HMI_CORE since the marker, counts as a crash: the marker stays, and
+ * auto-open stays off until Auto-open is set to On. */
 #define CPL_AUTO_OFF CPL_DIR "/autostart.off"
 #define CPL_AUTO_MARK CPL_DIR "/autostart.run"
+#define CPL_AUTO_RETRY CPL_DIR "/autostart.retry"
+#define CPL_HMI_CORE "/mnt/hbdebug/core/HmiMain.core" /* its newest crash dump */
 #define CPL_AUTO_DELAY_S                                                       \
   20 /* watcher armed at the earliest this long after plugin create */
 #define CPL_IO_USB                                                             \
   "/dev/io-usb/io-usb" /* io-usb's name (libusbdi opens it); there = io-usb is \
                           up. At a CIC start ~42 s */
+/* Early io-usb: while Auto-open is on, at plugin create the auto-open thread
+ * asks the CIC's process starter to run its package CPL_STARTER_PKG, which
+ * holds io-usb, at once, instead of when the CIC's own start manager asks for it
+ * (once the navigation map is ready, ~33 s into a CIC start). Only a run
+ * request, never a stop. When that request was sent, the thread waits
+ * CPL_AUTO_EARLY_DELAY_S instead of CPL_AUTO_DELAY_S before it loads libcicplay
+ * and looks for io-usb. */
+#define CPL_STARTER_START                                                      \
+  "/dev/starter/start" /* the process starter's request device */
+#define CPL_STARTER_PKG "FOURTH_PHASE" /* the package found by this name */
+#define CPL_AUTO_EARLY_DELAY_S                                                 \
+  12 /* with the early request sent: about 22 s into a CIC start, after       \
+        HmiMain has reported its HMI ready (17.4..18.6 s on B1009-500-1019C,  \
+        20.0..21.4 s on B1107-501-1121A). libcicplay is then loaded (~2 s)    \
+        while io-usb comes up (~24 s) */
 #define CPL_AUTO_SETTLE_MS                                                     \
-  2000 /* after arming: io-usb reports the devices already attached */
+  2000 /* after io-usb came up: it reports the devices already attached (a    \
+          cabled iPhone within ~1.3 s). Not waited for when the watch lists   \
+          an iPhone as it arms */
+#define CPL_AUTO_ARMED_MS                                                      \
+  300 /* and this long after arming: the watch's own reports (within 12 ms) */
 #define CPL_AUTO_USB_TRIES                                                     \
   3 /* failed USB watches while io-usb is up -> "noUSB" until the button */
 #define CPL_AUTO_USB_RETRY_MS 10000
 #define CPL_AUTO_OK_MS 10000
+/* The automatic Connect's job has not run on the HMI thread: given up after
+ * CPL_AUTO_JOB_MS, but after CPL_AUTO_JOB_MAX_MS while the session started ahead of
+ * it is alive (seen: 30.3 s in the queue, with the phone connected after 12). */
+#define CPL_AUTO_JOB_MS 20000
+#define CPL_AUTO_JOB_MAX_MS 120000
 #define CPL_AUTO_COOLDOWN_MS                                                   \
   5000 /* after a session end before the next automatic start */
 #define CPL_AUTO_MAX_FAILS                                                     \
@@ -142,6 +125,30 @@
 #define CPL_USB_AGAIN_MAX                                                      \
   3 /* automatic Connects after a USB hang, per CIC start */
 #define CPL_USB_AGAIN_GIVE_UP_MS 30000
+
+/* The media engine's owner's manual sync, paused while CarPlay starts (auto-open
+ * thread, only while Auto-open is on; once per CIC start). Both libraries are
+ * in the CIC's boot image and loaded at run time. */
+#define CPL_MME_LIB "libmme.so.1"
+#define CPL_QDB_LIB "libqdb.so.1"
+#define CPL_MME_CTRL                                                           \
+  "/dev/mme/zone1" /* the control context the CIC's own player asks its syncs  \
+                      on; MME makes zone1..zone3 some seconds after its        \
+                      database is there */
+#define CPL_MME_QDB "/dev/qdb/mme"      /* MME's database (mediastores) */
+#define CPL_MME_IBA_PATH "/mnt/hbdata/IBA" /* the owner's manual store */
+#define CPL_MME_API_TIMEOUT_MS                                                 \
+  2000 /* every MME call returns within this (send and reply) */
+#define CPL_MME_WINDOW_MS                                                      \
+  180000 /* store lookup and pause only this long after the auto-open loop    \
+            has armed its USB watch first (~41 s into a CIC start, ~25 s with \
+            the early io-usb request) */
+#define CPL_MME_NO_START_MS                                                    \
+  30000 /* paused and no CarPlay start since: resumed */
+#define CPL_MME_MAX_MS 90000 /* resumed at the latest this long after the pause */
+#define CPL_MME_RESUME_TRIES                                                   \
+  3 /* failed resumes (one per second) before giving up; a CIC restart       \
+       clears a pause */
 
 /* RAM: exists while CarPlay holds the CIC's video route (from the media audio
  * connection request (0x80) until it is released). AAPlugin does not read it.
@@ -154,17 +161,13 @@
  * connection 0x80 (AUX IN); libcicplay feeds the media to decoder 3
  * (audio_dra300.c); cicaalive sends the DM642 no audio track. If decoder 3
  * fails there is no other path: the page says so and the picture goes on.
- * Tuning of that one path: dra300.push selects push mode instead of pull;
- * dra300_ms.txt sets the jitter buffer target (40..1000 ms); dra300_packs.txt
- * sets packs per pull buffer (7..16: 7 is what mmipc_writer sends, 16 fills
- * the 32 KB buffer, audio_dra300.h pull_packs). With 16 packs and a 300 ms
+ * Decoder 3 runs in pull mode. CPL_DRA300_MS is the jitter buffer target,
+ * CPL_DRA300_PACKS the packs per pull buffer (7 is what mmipc_writer sends, 16
+ * fills the 32 KB buffer, audio_dra300.h pull_packs). With 16 packs and a 300 ms
  * target the DSP holds 168..336 ms, so a ~0.3 s stall of the SH4 (e.g. flash
  * reclaim) does not run it dry while keeping burst headroom. The Wi-Fi hold's
  * lead stays latencyMs - CPL_HOLD_OUT_MS so the hold covers Wi-Fi jitter. */
-#define CPL_DRA300_PUSH CPL_DIR "/dra300.push"
-#define CPL_DRA300_MS_TXT CPL_DIR "/dra300_ms.txt"
 #define CPL_DRA300_MS 300
-#define CPL_DRA300_PACKS_TXT CPL_DIR "/dra300_packs.txt"
 #define CPL_DRA300_PACKS 16
 /* Volume boost of the media (Settings): 3, 6 or 9 dB; 0, no file or anything
  * else = off. Read when decoder 3's writer starts; a choice on the settings
@@ -254,14 +257,13 @@
  * (video_dsp.c) and the offer's starting values, which cicplay.c replaces.
  * Physical size: the 8.8" 8:3 panel, 209 x 78 mm (computed from the diagonal:
  * 209.3 x 78.5; larger values cause iOS to draw small controls beside a huge
- * map). CPL_PHYSMM_TXT ("w h" in mm) replaces it. */
+ * map). */
 #define CPL_WIDTH 800
 #define CPL_HEIGHT 480
 #define CPL_UI_WIDTH 720
 #define CPL_WIDE_WIDTH 1280
 #define CPL_WIDE_MM_W 209
 #define CPL_WIDE_MM_H 78
-#define CPL_PHYSMM_TXT CPL_DIR "/physmm.txt"
 /* maxFPS offered to the phone. 10 leaves headroom for the DM642 decoder so the
  * DSP does not saturate on complex frames. CPL_FPS_TXT (a number 5..60)
  * replaces it. */
@@ -270,33 +272,11 @@
 /* outputLatencyMicros declared in /info for the media streams (100 "media",
  * 102). 0 as DiPlay and Apple's receiver SDK stub declare, although the DRA300
  * path adds its 200 ms FIFO, up to 147 ms with the DSP (pull) and the DSP's own
- * buffer (not measured). What iOS does with a non-zero value is not known.
- * CPL_MEDIA_LATENCY_TXT (microseconds, 0..2000000) replaces it. */
+ * buffer (not measured). What iOS does with a non-zero value is not known. */
 #define CPL_MEDIA_LATENCY_US 0
-#define CPL_MEDIA_LATENCY_TXT CPL_DIR "/media_latency_us.txt"
-/* TCP ACKs (src/net/cp_net.h). Default: one ACK at the end of each USB bulk IN
- * transfer (plus every Nth segment when ackevery.txt is non-zero). delack.on =
- * lwIP's own delayed ACK rule (up to 250 ms); ackall.on = ACK every data
- * segment immediately. */
-#define CPL_DELACK_ON CPL_DIR "/delack.on"
-#define CPL_ACKALL_ON CPL_DIR "/ackall.on"
-#define CPL_ACKEVERY_TXT                                                       \
-  CPL_DIR "/ackevery.txt" /* 0 = 1 ACK per bulk IN transfer, N = also every    \
-                             Nth segment */
-/* txsync.on = run bulk OUT synchronously in lwIP's linkoutput under the core
- * lock instead of in the NCM writer thread; txbatch.on = with the writer
- * thread, send up to 16 waiting frames in one NTB instead of one each. Read at
- * Connect. */
-#define CPL_TXSYNC_ON CPL_DIR "/txsync.on"
-#define CPL_TXBATCH_ON CPL_DIR "/txbatch.on"
-
-/* Test switch: with mirror.on a wireless session also runs an AirPlay screen mirroring receiver ("<name> Mirror")
- * beside CarPlay (airplay/ap_mirror.h). Its picture goes over CarPlay's while it streams. Read at Connect. */
-#define CPL_MIRROR_ON CPL_DIR "/mirror.on"
 
 /* Native 1280x480 route, the only CarPlay video route: the phone is offered
- * 1280x480 (one 1280x480 view area, CPL_WIDE_MM_W x CPL_WIDE_MM_H or
- * physmm.txt), and the DSP writes YCbCr 4:2:2 into surfaces of our own on
+ * 1280x480 (one 1280x480 view area, CPL_WIDE_MM_W x CPL_WIDE_MM_H), and the DSP writes YCbCr 4:2:2 into surfaces of our own on
  * hardware layer L1 (gf 6), which converts to RGB itself. A Connect is refused
  * when the mailbox or BAR2 is missing; when L1 or the DSP fails the display
  * stops with a status, the capture bound back. While the picture is shown the
@@ -316,13 +296,6 @@
 #define CPL_RGBST_STOPPING                                                     \
   3 /* L1 handed back, enable 0 written, waiting for the DSP before the        \
        surfaces go */
-/* Optional YCbCr byte-order override for L1. The range is fixed: the DSP always
- * outputs BT.601 limited and L1 uses its reset matrix. */
-#ifndef CPL_L1_ORDER_TXT /* the host tests use their own paths */
-#define CPL_L1_ORDER_TXT                                                       \
-  CPL_DIR "/l1order.txt" /* "0".."7": byte order (bits 0-1) and Cb/Cr swap     \
-                            (bit 2), fmt bits 8-10 */
-#endif
 #define CPL_L1_CID_NONE 29
 /* cicplay_l1_state() results. */
 #define CPL_L1ST_OFF 0 /* the route is not running (or failed) */
@@ -334,6 +307,14 @@
        cicplay_l1_take only */
 #define CPL_L1ST_PAUSED                                                        \
   4 /* a DSP stall: handed back, taken again at the next picture */
+#define CPL_L1ST_GIVEN                                                         \
+  5 /* libcicplay gave the screen back itself, as fn (cicplay_l1_arm) said no: \
+       HmiMain's own list and alpha are still to be put back by the plugin */
+/* cicplay_l1_arm(fn): what libcicplay asks or tells the plugin when it shows the
+ * first picture itself, and all the time while our picture has the screen
+ * (l1_layer.h l1_arm). On the flip thread. */
+#define CPL_L1AUTO_MAY 0   /* may our picture be on screen now? 1 yes */
+#define CPL_L1AUTO_SHOWN 1 /* it is (the return value is not used) */
 
 /* cicplay_input(kind, a, b) kinds (plugin -> libcicplay). Queued: the call
  * returns at once, a libcicplay thread sends it to the phone. */

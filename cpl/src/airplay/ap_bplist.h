@@ -61,8 +61,8 @@ int ap_bplist_encode(const struct ap_pl *root, uint8_t **out, size_t *out_len);
 /* Returns NULL if the buffer is not a well-formed bplist00. */
 struct ap_pl *ap_bplist_decode(const uint8_t *buf, size_t len);
 
-/* Renders a value as compact JSON-like text for logs (data as hex, long data
- * truncated). Returns a malloc'd string, never NULL unless out of memory. */
+/* Renders a value as compact JSON-like text for logs: names, MAC addresses and
+ * UUIDs as "-" and data as its length. Returns a malloc'd string, never NULL unless out of memory. */
 char *ap_pl_dump(const struct ap_pl *pl);
 
 #endif

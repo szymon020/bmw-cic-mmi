@@ -300,25 +300,3 @@ void ap_addr_set_port(struct ap_addr *addr, int port)
     else if (ss->ss_family == AF_INET6)
         ((struct sockaddr_in6 *)ss)->sin6_port = lwip_htons((u16_t)port);
 }
-
-void ap_addr_text(const struct ap_addr *addr, char *out, size_t out_len)
-{
-    char host[48] = "?";
-    const struct sockaddr_storage *ss = (const struct sockaddr_storage *)addr->storage;
-    int port = 0;
-    if (ss->ss_family == AF_INET) {
-        const struct sockaddr_in *sa4 = (const struct sockaddr_in *)ss;
-        lwip_inet_ntop(AF_INET, &sa4->sin_addr, host, sizeof(host));
-        port = lwip_ntohs(sa4->sin_port);
-    } else if (ss->ss_family == AF_INET6) {
-        const struct sockaddr_in6 *sa6 = (const struct sockaddr_in6 *)ss;
-        const uint8_t *b = (const uint8_t *)&sa6->sin6_addr;
-        static const uint8_t v4map[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-        if (memcmp(b, v4map, 12) == 0)
-            snprintf(host, sizeof(host), "%u.%u.%u.%u", b[12], b[13], b[14], b[15]);
-        else
-            lwip_inet_ntop(AF_INET6, &sa6->sin6_addr, host, sizeof(host));
-        port = lwip_ntohs(sa6->sin6_port);
-    }
-    snprintf(out, out_len, "%s:%d", host, port);
-}

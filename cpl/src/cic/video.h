@@ -11,8 +11,7 @@ enum video_codec { VIDEO_H264, VIDEO_HEVC };
 
 struct video;
 
-/* display is not used here: NULL. If dump_path is set, the raw bitstream as
- * received is also appended to that file. */
+/* display and dump_path are not used here: NULL. */
 struct video *video_open(struct display *display, const char *dump_path);
 /* (Re)starts the decoder. config is the codec configuration record (avcC /
  * hvcC contents) carrying the parameter sets, or NULL/0 if they come in-band. */

@@ -13,6 +13,7 @@ struct aac_dec {
     enum aac_dec_type type;
     int rate, channels;
     int used;                 /* ELD: a unit was decoded since the open or the last reset */
+    uint8_t unit[MAX_AU + 2] __attribute__((aligned(4))); /* FAAD2 (aac_spectrum.h) wants it at an even address, a zero behind it */
     const char *error;
 };
 
@@ -97,7 +98,9 @@ int aac_dec_run(struct aac_dec *d, const uint8_t *au, size_t len, const int16_t 
     }
     memset(&info, 0, sizeof(info));
     d->used = 1;
-    out = NeAACDecDecode(d->faad, &info, (unsigned char *)au, (unsigned long)len);
+    memcpy(d->unit, au, len);
+    d->unit[len] = 0;
+    out = NeAACDecDecode(d->faad, &info, d->unit, (unsigned long)len);
     if (info.error) {
         d->error = NeAACDecGetErrorMessage(info.error);
         return -1;

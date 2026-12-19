@@ -107,25 +107,6 @@ typedef struct pcim_stats {
 } pcim_stats_t;
 extern pcim_stats_t pcim_stats;
 
-#ifdef PCIM_SEG_TIMING
-/* Measurement build only: job segments that ended by their own MASTEROK interrupt (not one found by the poll),
- * by size class: start (before MWRITE, seg_go) to the interrupt, htime ticks. Written with interrupts off in the
- * HWI; read and cleared by the task while no job runs. hwi: time in our handler for a job segment, without
- * pci_isr and the BIOS dispatcher. gap: from the end of a segment that yielded the master (a waiter) to the start
- * of the next one, by who had the master when it was given back (0 IPC, 1 our own synchronous transfers). */
-#define PCIM_SEGT_CLASSES 6
-typedef struct pcim_segt {
-    uint32_t n[PCIM_SEGT_CLASSES], ticks[PCIM_SEGT_CLASSES], min[PCIM_SEGT_CLASSES], max[PCIM_SEGT_CLASSES];
-    uint32_t hwi_n, hwi_ticks, hwi_max;
-    uint32_t gap_n[2], gap_ticks[2], gap_max[2];
-} pcim_segt_t;
-extern volatile pcim_segt_t pcim_segt;
-#define PCIM_HOST_BUS_LO 0x40000000u
-#define PCIM_HOST_BUS_HI 0x60000000u
-/* 0: <= 64 (state, block words), 1: <= 256, 2: <= 1024, 3: <= 5120, 4: larger; 5: > 64 B into host RAM */
-int pcim_segt_class(uint32_t bytes, uint32_t bus);
-void pcim_segt_clear(void);
-#endif
 
 #ifndef _TMS320C6X
 /* PC fake target: bus [bus, bus + n) is the memory at mem. fail_k: the k-th transfer from now (synchronous or

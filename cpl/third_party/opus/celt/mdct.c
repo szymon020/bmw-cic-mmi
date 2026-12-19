@@ -1,3 +1,4 @@
+/* Modified for the CIC, not upstream libopus: the parts under OPUS_SH4_ASM (NOTICE, 6.). */
 /* Copyright (c) 2007-2008 CSIRO
    Copyright (c) 2007-2008 Xiph.Org Foundation
    Written by Jean-Marc Valin */
@@ -55,6 +56,9 @@
 
 #if defined(MIPSr1_ASM)
 #include "mips/mdct_mipsr1.h"
+#endif
+#if defined(OPUS_SH4_ASM)
+#include "sh4/mdct_sh4.h"
 #endif
 
 

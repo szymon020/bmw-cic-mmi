@@ -119,18 +119,13 @@ static uint8_t host_c64hot_run[L2_BYTES];
 #define L2_HOST_BAD(s)     (memcmp(host_c64hot_run, L2_LOAD, L2_BYTES) != 0)
 #endif
 /* The L2 code's checksum also per block of 1 KB (l2_scan): which blocks another user of the pool overwrote is
- * counted and logged, and with the host flag RGBOUT_HF_L2_PART only those are copied back (l2_ensure). */
+ * counted and logged. */
 /* RGB output (native 1280 route, rgbout.c): pictures go into a layermanager displayable in Carmine VRAM by PCI
  * master writes when the host's SEI + mailbox ask for it; without them nothing changes. Needs memTab 4: its
  * RGBOUT_IO_BYTES after the L2 code take the mailbox reads during get-picture (the code stays intact); the
  * pixels go through the SDRAM staging frame (rgbout.h). */
 #ifndef SHIM_RGBOUT
 #define SHIM_RGBOUT        1
-#endif
-#if SHIM_RGBOUT
-#define SHIM_HOST_FLAGS()   rgbout_host_flags()
-#else
-#define SHIM_HOST_FLAGS()   0u
 #endif
 #define SHIM_MAGIC         0x41564331u      /* 'AVC1' */
 #define SHIM_MAX_INST      4
@@ -568,7 +563,7 @@ static void l2_image_sums(shim_inst_t *s)
  * priority audio task can run, use the pool, and post it back. Because the Scratch pool contents may be overwritten
  * during the yield, the row hook runs l2_ensure and re-initializes the decoder's scratch state before returning,
  * and rgbout re-reads its L2 io area. Persistent decoder state lives in memTab 3 (vdd's State pool), not in the
- * Scratch pool. The host block's RGBOUT_HF_NO_YIELD flag disables yielding.
+ * Scratch pool.
  */
 #ifndef SHIM_POOL_YIELD
 #define SHIM_POOL_YIELD     1               /* needs the decoder's row hook (ih264d_bmw_row_hook) */
@@ -576,7 +571,6 @@ static void l2_image_sums(shim_inst_t *s)
 #ifndef SHIM_POOL_YIELD_MS
 #define SHIM_POOL_YIELD_MS  12u
 #endif
-#define SHIM_POOL_YIELD_LONG_MS 24u         /* with RGBOUT_HF_YIELD_24 */
 #define SHIM_HT_PER_MS      62500u          /* htime counts per ms (inferred, shim_image.h) */
 /* VDD_POOL_SEM_PTR, vdd's Scratch-pool semaphore handle: shim_image.h */
 
@@ -588,9 +582,6 @@ static struct {
     uint32_t t_rel, yield_ticks;    /* htime it was handed on; total time handed on (decode times leave it out) */
     uint32_t w_hold_max, w_yield, w_copy;   /* the SHIM_LOG_EVERY window */
     uint32_t n_rows;            /* row hook calls */
-#if SHIM_RGBOUT && RGBOUT_EARLY
-    int early;                  /* the running decode call may write finished rows early (rgbout.h) */
-#endif
 } PY;
 
 /* htime since t0, 0 if the clock reads earlier than t0 (htime can step back by up to one tick, pcim.c) */
@@ -645,33 +636,8 @@ static void shim_pool(int take)
 
 static int l2_ensure(shim_inst_t *s);
 
-#if SHIM_RGBOUT && RGBOUT_EARLY
-#ifndef _TMS320C6X
-uint32_t shim_host_early_min = RGBOUT_EARLY_MIN_BYTES;
-void (*shim_host_after_early)(void);
-#define EARLY_MIN shim_host_early_min
-#else
-#define EARLY_MIN RGBOUT_EARLY_MIN_BYTES
-#endif
-#endif
 #if SHIM_POOL_YIELD
 
-#if SHIM_RGBOUT && RGBOUT_EARLY
-static void early_rows(shim_inst_t *s)
-{
-    avcd_early_t e;
-    uint32_t t0;
-    int r;
-    if (!PY.early)
-        return;
-    t0 = HTIME();
-    r = avcd_early(&s->dec, &e);
-    if (r)
-        rgbout_early_rows(r > 0 ? &e : 0, (uint8_t *)s->mem[MT_L2].base + L2_CODE_SPAN, RGBOUT_IO_BYTES,
-                          (uint8_t *)s->mem[MT_L2].base, L2_CODE_SPAN);
-    PY.yield_ticks += ht_since(t0);     /* the decode times leave it out (it is in rgbout's conv) */
-}
-#endif
 /* ensure L2 code is intact before returning to the decoder */
 static void row_ensure(shim_inst_t *s)
 {
@@ -692,21 +658,14 @@ static void row_hook(void)
 #endif
     PY.n_rows++;
     shim_stats.n_row_hook++;
-    if (!s || PY.released || (SHIM_HOST_FLAGS() & RGBOUT_HF_NO_YIELD) || ht_since(PY.t_held) < th) {
+    if (!s || PY.released || ht_since(PY.t_held) < th) {
         return;
     }
     c0 = shim_stats.n_l2_copy;
     shim_pool(0);
     shim_pool(1);
-#if SHIM_RGBOUT && RGBOUT_EARLY
-    early_rows(s);              /* may overwrite the L2 code area (strips) and the io area */
-#ifndef _TMS320C6X
-    if (shim_host_after_early)
-        shim_host_after_early();
-#endif
-#endif
     row_ensure(s);
-    /* Re-initialize QDMA completion markers in L2SCR after audio / early_rows may have overwritten 0x500 */
+    /* Re-initialize QDMA completion markers in L2SCR after audio may have overwritten 0x500 */
     avcd_c64avc_set_scratch(&s->dec, s->mem[MT_L2].base, L2_CODE_SPAN);
 #ifndef _TMS320C6X
     if (L2_HOST_BAD(s))
@@ -813,9 +772,6 @@ static void src_cpu(void)
  * picture so backlog tracking stays in sync. */
 static void dec_call(shim_inst_t *s, const uint8_t *buf, uint32_t len, uint32_t ts, avcd_out_t *o)
 {
-#if SHIM_RGBOUT && RGBOUT_EARLY
-    int complete;
-#endif
     if (l2_ensure(s) != 0) {
         memset(o, 0, sizeof(*o));
         o->error_code = AVC_ERRBIT_FATAL;
@@ -824,12 +780,6 @@ static void dec_call(shim_inst_t *s, const uint8_t *buf, uint32_t len, uint32_t 
 #ifndef _TMS320C6X
     if (L2_HOST_BAD(s))
         shim_stats.n_l2_bad_run++;
-#endif
-#if SHIM_RGBOUT
-#if RGBOUT_EARLY
-    PY.early = len >= EARLY_MIN && s->rgb_m && !s->dec.display_order && !s->flushing;
-    rgbout_early_begin(PY.early, s->rgb_m);
-#endif
 #endif
     avcd_c64avc_set_scratch(&s->dec, s->mem[MT_L2].base, L2_CODE_SPAN);
 #if SHIM_RGBOUT
@@ -850,16 +800,9 @@ static void dec_call(shim_inst_t *s, const uint8_t *buf, uint32_t len, uint32_t 
     rgbout_pump((uint8_t *)s->mem[MT_L2].base + L2_CODE_SPAN, RGBOUT_IO_BYTES);
 #endif
 #if SHIM_RGBOUT
-#if RGBOUT_EARLY
-    complete = avcd_early_complete(&s->dec);
-    PY.early = 0;
-#endif
     if (o->frame_decoded) {
         rgbout_decoded();
     }
-#if RGBOUT_EARLY
-    rgbout_early_end(o, complete && o->frame_decoded && o->output_present && o->error_code == 0);
-#endif
 #endif
 }
 

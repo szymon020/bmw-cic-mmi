@@ -32,6 +32,8 @@ struct ap_rtsp_msg {
  * occupies, or 0 if the message is not complete yet. */
 size_t ap_rtsp_parse(const uint8_t *buf, size_t len, struct ap_rtsp_msg *msg);
 const char *ap_rtsp_header(const struct ap_rtsp_msg *msg, const char *lower_name);
+/* The path for the log, without the "rtsp://<address>" in front. */
+const char *ap_rtsp_log_path(const struct ap_rtsp_msg *msg);
 
 /* Appends a response: status line in the request's protocol, the optional
  * Content-Type, the request's CSeq, Content-Length, and the body. */

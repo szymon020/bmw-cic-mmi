@@ -79,18 +79,17 @@ size_t cp_ctrl_build_request(const struct cp_mdns_ctrl *to, const char *device_i
 /* The status code of the phone's answer, or 0. */
 static int ask(struct cp_ctrl *c, const struct cp_mdns_ctrl *e)
 {
-    char req[320], ans[256], where[64];
+    char req[320], ans[256];
     int code = 0, fd;
     uint64_t end;
     size_t got = 0, n = cp_ctrl_build_request(e, c->cfg.device_id, c->cfg.source_version, req, sizeof(req));
     if (!n) {
-        LOGE(TAG, "no request: device id %s", c->cfg.device_id ? c->cfg.device_id : "missing");
+        LOGE(TAG, "no request: device id %s", c->cfg.device_id ? "malformed" : "missing");
         return 0;
     }
-    addr_text(e, where, sizeof(where));
     fd = ap_net_tcp_connect(e->addr, e->is_v6, e->port, CONNECT_TIMEOUT_MS);
     if (fd < 0) {
-        LOGW(TAG, "asked the iPhone at %s to connect: no connection", where);
+        LOGW(TAG, "asked the iPhone to connect (IPv%d port %u): no connection", e->is_v6 ? 6 : 4, (unsigned)e->port);
         return 0;
     }
     ans[0] = '\0';
@@ -106,9 +105,10 @@ static int ask(struct cp_ctrl *c, const struct cp_mdns_ctrl *e)
     }
     ap_net_close(fd);
     if (sscanf(ans, "HTTP/%*d.%*d %d", &code) == 1)
-        LOGI(TAG, "asked the iPhone at %s to connect: HTTP %d", where, code);
+        LOGI(TAG, "asked the iPhone to connect (IPv%d port %u): HTTP %d", e->is_v6 ? 6 : 4, (unsigned)e->port, code);
     else
-        LOGW(TAG, "asked the iPhone at %s to connect: connected, not answered", where);
+        LOGW(TAG, "asked the iPhone to connect (IPv%d port %u): connected, not answered", e->is_v6 ? 6 : 4,
+             (unsigned)e->port);
     return code;
 }
 
@@ -235,7 +235,6 @@ void cp_ctrl_found(struct cp_ctrl *c, const struct cp_mdns_ctrl *ctrl)
 {
     struct cp_mdns_ctrl *e;
     int fresh;
-    char where[64];
     if (!c || !ctrl->port)
         return;
     pthread_mutex_lock(&c->lock);
@@ -243,8 +242,6 @@ void cp_ctrl_found(struct cp_ctrl *c, const struct cp_mdns_ctrl *ctrl)
     fresh = e->port != ctrl->port || memcmp(e->addr, ctrl->addr, sizeof(e->addr)) != 0;
     *e = *ctrl;
     pthread_mutex_unlock(&c->lock);
-    if (fresh) {
-        addr_text(ctrl, where, sizeof(where));
-        LOGI(TAG, "found the iPhone's _carplay-ctrl._tcp \"%s\" at %s", ctrl->instance, where);
-    }
+    if (fresh)
+        LOGI(TAG, "found the iPhone's _carplay-ctrl._tcp (IPv%d port %u)", ctrl->is_v6 ? 6 : 4, (unsigned)ctrl->port);
 }

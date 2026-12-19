@@ -8,7 +8,7 @@
 
 #define TAG "opus"
 
-/* 3: pitch pre-filter on; 5 and up costs about twice as much on the SH4. */
+/* 3: without the pitch pre-filter, which comes with 5 and more than doubles the cost on the SH4. */
 #define ENC_COMPLEXITY 3
 
 struct cp_opus_decoder {

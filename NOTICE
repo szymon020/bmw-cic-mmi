@@ -77,6 +77,9 @@ delay window table (libfaad/eld_win.h) and filterbank follow FFmpeg's
 libavcodec/aactab.c and aac/aacdec_dsp_template.c (https://ffmpeg.org/):
 Copyright (c) 2005-2006 Oded Shimon, 2006-2007 Maxim Gavrilov and the FFmpeg
 developers, GNU Lesser General Public License v2.1 or later.
+cpl/patches/faad2-2.11.4-sh4.patch has the filterbank, mid/side stereo, the
+Huffman decoding of the spectrum, its dequantisation and the 16 bit output done
+by our own cpl/src/cic/aac_fb* and aac_spectrum* (with SH-4 assembly).
 https://github.com/FreewareAdvancedAudio/faad2 (from https://github.com/knik0/faad2)
 Copyright (C) 2003-2005 M. Bakker, Nero AG, http://www.nero.com
 Licensed under the GNU General Public License v2.0 or later (used here under
@@ -86,8 +89,12 @@ Code from FAAD2 is copyright (c) Nero AG, www.nero.com
 
 6. Opus (libopus) 1.5.2
 -----------------------
-Statically linked into CPL/libcicplay.so, with one local change (celt/pitch.h
-and celt/pitch.c: a restrict qualifier removed for gcc 3.3.5).
+Statically linked into CPL/libcicplay.so, with local changes:
+- celt/pitch.h and celt/pitch.c: a restrict qualifier removed for gcc 3.3.5.
+- SH-4 assembly with the same output, used when OPUS_SH4_ASM is defined: new
+  files in celt/sh4/ and silk/sh4/ (same license), called from celt/arch.h,
+  bands.c, celt_decoder.c, celt_encoder.c, entcode.c, kiss_fft.c, mdct.c, vq.c,
+  silk/LPC_analysis_filter.c, decode_core.c, macros.h and src/opus_encoder.c.
 https://opus-codec.org/
 Licensed under the 3-clause BSD License:
 

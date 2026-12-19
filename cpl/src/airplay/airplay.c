@@ -86,7 +86,6 @@ static void *accept_main(void *arg)
     struct airplay_server *server = arg;
     while (!atomic_load(&server->stopping)) {
         struct ap_addr peer;
-        char text[72];
         reap_sessions(server);
         int fd = ap_net_accept(server->listen_fd, ACCEPT_POLL_MS, &peer);
         if (fd == AP_NET_ACCEPT_TIMEOUT)
@@ -96,7 +95,6 @@ static void *accept_main(void *arg)
                 LOGE(TAG, "control listener failed; no further connections will be accepted");
             break;
         }
-        ap_addr_text(&peer, text, sizeof(text));
 
         /* DiPlay lets connections overlap (a phone reconnecting before the old
          * connection has timed out), so keep a few slots. */
@@ -108,12 +106,11 @@ static void *accept_main(void *arg)
         int id = ++server->next_session_id;
         pthread_mutex_unlock(&server->lock);
         if (slot < 0) {
-            LOGW(TAG, "TCP connection from %s refused: %d sessions already open", text,
-                 AP_MAX_SESSIONS);
+            LOGW(TAG, "TCP connection refused: %d sessions already open", AP_MAX_SESSIONS);
             ap_net_close(fd);
             continue;
         }
-        LOGI(TAG, "TCP connection accepted from %s (session %d)", text, id);
+        LOGI(TAG, "TCP connection accepted (session %d)", id);
         struct ap_session *s = ap_session_start(server, id, fd, &peer);
         if (!s) {
             ap_net_close(fd);
@@ -178,6 +175,7 @@ struct airplay_server *airplay_start(const struct airplay_config *config,
     pthread_mutex_init(&server->lock, NULL);
     pthread_mutex_init(&server->pair_lock, NULL);
     pthread_mutex_init(&server->back_lock, NULL);
+    ap_srp_ahead_init(server);
     if (!config->mfi)
         LOGW(TAG, "no MFi identity configured: /auth-setup will fail and a phone will not proceed");
 
@@ -195,8 +193,10 @@ struct airplay_server *airplay_start(const struct airplay_config *config,
         goto fail;
     }
     ap_server_state(server, AIRPLAY_STATE_LISTENING);
+    ap_srp_ahead_prepare(server);
     return server;
 fail:
+    ap_srp_ahead_free(server);
     pthread_mutex_destroy(&server->lock);
     pthread_mutex_destroy(&server->pair_lock);
     pthread_mutex_destroy(&server->back_lock);
@@ -224,6 +224,7 @@ void airplay_stop(struct airplay_server *server)
         pthread_mutex_unlock(&server->lock);
         ap_session_join(s);
     }
+    ap_srp_ahead_free(server);
     LOGI(TAG, "AirPlay receiver stopped");
     pthread_mutex_destroy(&server->lock);
     pthread_mutex_destroy(&server->pair_lock);

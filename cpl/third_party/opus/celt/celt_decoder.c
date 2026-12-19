@@ -1,3 +1,4 @@
+/* Modified for the CIC, not upstream libopus: the parts under OPUS_SH4_ASM (NOTICE, 6.). */
 /* Copyright (c) 2007-2008 CSIRO
    Copyright (c) 2007-2010 Xiph.Org Foundation
    Copyright (c) 2008 Gregory Maxwell
@@ -49,6 +50,9 @@
 #include "float_cast.h"
 #include <stdarg.h>
 #include "celt_lpc.h"
+#if defined(OPUS_SH4_ASM)
+#include "sh4/celt_sh4.h"
+#endif
 #include "vq.h"
 
 #ifdef ENABLE_DEEP_PLC
@@ -297,9 +301,17 @@ void deemphasis(celt_sig *in[], opus_val16 *pcm, int N, int C, int downsample, c
    (void)accum;
    celt_assert(accum==0);
 #endif
-   ALLOC(scratch, N, celt_sig);
    coef0 = coef[0];
    Nd = N/downsample;
+#if defined(OPUS_SH4_ASM)
+   if (downsample == 3 && C == 1 && !accum && coef[1] == 0)
+   {
+      mem[0] = celt_sh4_deemphasis3(in[0], pcm, Nd, coef0, mem[0]);
+      RESTORE_STACK;
+      return;
+   }
+#endif
+   ALLOC(scratch, N, celt_sig);
    c=0; do {
       int j;
       celt_sig * OPUS_RESTRICT x;
@@ -451,8 +463,14 @@ void celt_synthesis(const CELTMode *mode, celt_norm *X, celt_sig * out_syn[],
    /* Saturate IMDCT output so that we can't overflow in the pitch postfilter
       or in the */
    c=0; do {
+#if defined(OPUS_SH4_ASM)
+      /* N is a multiple of 4 */
+      celt_sh4_saturate(out_syn[c], N>>2, SIG_SAT);
+      (void)i;
+#else
       for (i=0;i<N;i++)
          out_syn[c][i] = SATURATE(out_syn[c][i], SIG_SAT);
+#endif
    } while (++c<CC);
    RESTORE_STACK;
 }

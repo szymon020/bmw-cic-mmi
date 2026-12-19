@@ -1,3 +1,4 @@
+/* Modified for the CIC, not upstream libopus: the parts under OPUS_SH4_ASM (NOTICE, 6.). */
 /* Copyright (c) 2007-2008 CSIRO
    Copyright (c) 2007-2010 Xiph.Org Foundation
    Copyright (c) 2008 Gregory Maxwell
@@ -49,6 +50,17 @@
 #include "float_cast.h"
 #include <stdarg.h>
 #include "celt_lpc.h"
+#if defined(OPUS_SH4_ASM)
+#include "sh4/celt_sh4.h"
+
+static int sh4_any_sample(const opus_val16 *x, int len)
+{
+   while (len-- > 0)
+      if (*x++ != 0)
+         return 1;
+   return 0;
+}
+#endif
 #include "vq.h"
 
 
@@ -276,6 +288,18 @@ static int transient_analysis(const opus_val32 * OPUS_RESTRICT in, int len, int 
       opus_int32 unmask=0;
       opus_val32 norm;
       opus_val16 maxE;
+#if defined(OPUS_SH4_ASM)
+      int shift;
+      (void)mem0;
+      (void)mem1;
+      (void)i;
+      /* len is 240, 360, 600 or 1080: whole groups of 3. The normalization is left to the forward pass. */
+      shift = celt_sh4_transient_hp(in+c*len, tmp, len/3);
+      OPUS_CLEAR(tmp, 12);
+      shift = 14-celt_ilog2(MAX16(1, shift));
+      mean = celt_sh4_transient_fwd(tmp, len2, 2*shift, forward_shift);
+      maxE = celt_sh4_transient_bwd(tmp, len2);
+#else
       mem0=0;
       mem1=0;
       /* High-pass filter: (1 - 2*z^-1 + z^-2) / (1 - z^-1 + .5*z^-2) */
@@ -354,6 +378,7 @@ static int transient_analysis(const opus_val32 * OPUS_RESTRICT in, int len, int 
          maxE = MAX16(maxE, 0.125f*mem0);
 #endif
       }
+#endif
       /*for (i=0;i<len2;i++)printf("%f ", tmp[i]/mean);printf("\n");*/
 
       /* Compute the ratio of the "frame energy" over the harmonic mean of the energy.
@@ -531,6 +556,24 @@ void celt_preemphasis(const opus_val16 * OPUS_RESTRICT pcmp, celt_sig * OPUS_RES
    }
 
    Nu = N/upsample;
+#if defined(OPUS_SH4_ASM)
+   /* Two of the upsample samples are not 0. The float build's clipping is not done in fixed point. */
+   if (coef[1] == 0 && upsample != 1 && Nu > 0)
+   {
+      OPUS_CLEAR(inp, N);
+      inp[0] = -m;
+      for (i=0;i<Nu;i++)
+      {
+         const opus_val16 x = SCALEIN(*pcmp);
+         pcmp += CC;
+         inp[0] += SHL32(EXTEND32(x), SIG_SHIFT);
+         inp[1] = -SHR32(MULT16_16(coef0, x), 15-SIG_SHIFT);
+         inp += upsample;
+      }
+      *mem = 0;
+      return;
+   }
+#endif
    if (upsample!=1)
    {
       OPUS_CLEAR(inp, N);
@@ -592,6 +635,21 @@ static opus_val32 l1_metric(const celt_norm *tmp, int N, int LM, opus_val16 bias
 
 }
 
+/* haar1() and l1_metric() of its result */
+static opus_val32 haar1_l1_metric(celt_norm *X, int N0, int stride, int N, int LM, opus_val16 bias)
+{
+#if defined(OPUS_SH4_ASM)
+   if (N0>=2 && !(N0&1))
+   {
+      opus_val32 L1 = celt_sh4_haar1_l1(X, N0, stride);
+      (void)N;
+      return MAC16_32_Q15(L1, LM*bias, L1);
+   }
+#endif
+   haar1(X, N0, stride);
+   return l1_metric(X, N, LM, bias);
+}
+
 static int tf_analysis(const CELTMode *m, int len, int isTransient,
       int *tf_res, int lambda, celt_norm *X, int N0, int LM,
       opus_val16 tf_estimate, int tf_chan, int *importance)
@@ -639,8 +697,7 @@ static int tf_analysis(const CELTMode *m, int len, int isTransient,
       if (isTransient && !narrow)
       {
          OPUS_COPY(tmp_1, tmp, N);
-         haar1(tmp_1, N>>LM, 1<<LM);
-         L1 = l1_metric(tmp_1, N, LM+1, bias);
+         L1 = haar1_l1_metric(tmp_1, N>>LM, 1<<LM, N, LM+1, bias);
          if (L1<best_L1)
          {
             best_L1 = L1;
@@ -657,9 +714,7 @@ static int tf_analysis(const CELTMode *m, int len, int isTransient,
          else
             B = k+1;
 
-         haar1(tmp, N>>k, 1<<k);
-
-         L1 = l1_metric(tmp, N, B, bias);
+         L1 = haar1_l1_metric(tmp, N>>k, 1<<k, N, B, bias);
 
          if (L1 < best_L1)
          {
@@ -1202,6 +1257,31 @@ static int run_prefilter(CELTEncoder *st, celt_sig *in, celt_sig *prefilter_mem,
 
    mode = st->mode;
    overlap = mode->overlap;
+#if defined(OPUS_SH4_ASM)
+   /* Filter off, as in the frame before: the input stays as it is. The same state as below, without the copies. */
+   if (!enabled && st->prefilter_gain==0)
+   {
+      c=0; do {
+         celt_sig *x = in+c*(N+overlap);
+         celt_sig *mem = prefilter_mem+c*COMBFILTER_MAXPERIOD;
+         OPUS_COPY(x, st->in_mem+c*overlap, overlap);
+         OPUS_COPY(st->in_mem+c*overlap, x+N, overlap);
+         if (N>=COMBFILTER_MAXPERIOD)
+         {
+            OPUS_COPY(mem, x+overlap+N-COMBFILTER_MAXPERIOD, COMBFILTER_MAXPERIOD);
+         } else {
+            OPUS_MOVE(mem, mem+N, COMBFILTER_MAXPERIOD-N);
+            OPUS_COPY(mem+COMBFILTER_MAXPERIOD-N, x+overlap, N);
+         }
+      } while (++c<CC);
+      st->prefilter_period = IMAX(st->prefilter_period, COMBFILTER_MINPERIOD);
+      *gain = 0;
+      *pitch = COMBFILTER_MINPERIOD;
+      *qgain = 0;
+      RESTORE_STACK;
+      return 0;
+   }
+#endif
    ALLOC(_pre, CC*(N+COMBFILTER_MAXPERIOD), celt_sig);
 
    pre[0] = _pre;
@@ -1641,8 +1721,16 @@ int celt_encode_with_ec(CELTEncoder * OPUS_RESTRICT st, const opus_val16 * pcm, 
 
    ALLOC(in, CC*(N+overlap), celt_sig);
 
+#if defined(OPUS_SH4_ASM)
+   /* In fixed point only whether they are 0 counts: up to the first sample that is not. */
+   sample_max=st->overlap_max;
+   if (sample_max==0)
+      sample_max=sh4_any_sample(pcm, C*(N-overlap)/st->upsample);
+   st->overlap_max=sh4_any_sample(pcm+C*(N-overlap)/st->upsample, C*overlap/st->upsample);
+#else
    sample_max=MAX32(st->overlap_max, celt_maxabs16(pcm, C*(N-overlap)/st->upsample));
    st->overlap_max=celt_maxabs16(pcm+C*(N-overlap)/st->upsample, C*overlap/st->upsample);
+#endif
    sample_max=MAX32(sample_max, st->overlap_max);
 #ifdef FIXED_POINT
    silence = (sample_max==0);

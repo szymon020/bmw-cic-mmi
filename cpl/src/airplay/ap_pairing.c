@@ -3,6 +3,7 @@
  * PairVerify and MfiSapAuthSetup. The first two speak TLV8; a failure is
  * reported inside a normal 200 response as {State, Error=2}.
  */
+#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -66,11 +67,109 @@ void ap_pair_setup_reset(struct ap_pair_setup *ps)
     memset(ps, 0, sizeof(*ps));
 }
 
+/* ---- the SRP state, ahead ----
+ * The phone runs a whole pair-setup on every connection, and its first answer needs two 3072-bit exponentiations that
+ * do not depend on the phone: 0.6 s of the CIC's CPU, 0.85 s with the random generator's first seed. They are made
+ * while the phone is not there yet, at the priority of the HMI's own workers (below the rest of CarPlay's threads),
+ * so that the HMI does not wait for them. A connection that comes first waits for the rest, at its own priority. */
+
+#define AHEAD_PRIO 9
+
+static void *ahead_main(void *arg)
+{
+    struct ap_srp_ahead *a = arg;
+    struct ap_srp *srp = ap_srp_start(SETUP_USERNAME, SETUP_CODE, NULL, NULL);
+    pthread_mutex_lock(&a->lock);
+    a->srp = srp;
+    a->busy = false;
+    pthread_cond_broadcast(&a->cond);
+    pthread_mutex_unlock(&a->lock);
+    LOGI(TAG, "SRP computed ahead%s", srp ? "" : ": FAILED");
+    return NULL;
+}
+
+/* Under the lock: the computation gets the caller's priority, as the caller now waits for it. */
+static void ahead_hurry(struct ap_srp_ahead *a)
+{
+#ifdef __QNXNTO__
+    struct sched_param sp;
+    int policy;
+    if (pthread_getschedparam(pthread_self(), &policy, &sp) == 0 && sp.sched_priority > AHEAD_PRIO)
+        (void)pthread_setschedparam(a->thread, SCHED_RR, &sp);
+#else
+    (void)a;
+#endif
+}
+
+void ap_srp_ahead_init(struct airplay_server *server)
+{
+    struct ap_srp_ahead *a = &server->srp_ahead;
+    memset(a, 0, sizeof(*a));
+    pthread_mutex_init(&a->lock, NULL);
+    pthread_cond_init(&a->cond, NULL);
+}
+
+void ap_srp_ahead_prepare(struct airplay_server *server)
+{
+    struct ap_srp_ahead *a = &server->srp_ahead;
+    pthread_attr_t attr;
+    if (atomic_load(&server->stopping))
+        return;
+    pthread_mutex_lock(&a->lock);
+    if (!a->srp && !a->busy) {
+        if (a->started)
+            pthread_join(a->thread, NULL); /* it has given up the lock for the last time: ends at once */
+        pthread_attr_init(&attr);
+#ifdef __QNXNTO__
+        struct sched_param sp;
+        int policy;
+        if (pthread_getschedparam(pthread_self(), &policy, &sp) == 0 && sp.sched_priority > AHEAD_PRIO) {
+            sp.sched_priority = AHEAD_PRIO;
+            pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+            pthread_attr_setschedpolicy(&attr, SCHED_RR);
+            pthread_attr_setschedparam(&attr, &sp);
+        }
+#endif
+        a->busy = a->started = pthread_create(&a->thread, &attr, ahead_main, a) == 0;
+        pthread_attr_destroy(&attr);
+    }
+    pthread_mutex_unlock(&a->lock);
+}
+
+/* The prepared state, which is the caller's from now on; NULL if there is none. */
+static struct ap_srp *ahead_take(struct ap_srp_ahead *a)
+{
+    struct ap_srp *srp;
+    pthread_mutex_lock(&a->lock);
+    if (a->busy)
+        ahead_hurry(a);
+    while (a->busy)
+        pthread_cond_wait(&a->cond, &a->lock);
+    srp = a->srp;
+    a->srp = NULL;
+    pthread_mutex_unlock(&a->lock);
+    return srp;
+}
+
+void ap_srp_ahead_free(struct airplay_server *server)
+{
+    struct ap_srp_ahead *a = &server->srp_ahead;
+    ap_srp_free(ahead_take(a));
+    if (a->started)
+        pthread_join(a->thread, NULL);
+    pthread_cond_destroy(&a->cond);
+    pthread_mutex_destroy(&a->lock);
+}
+
 static void setup_m2(struct ap_session *s, struct ap_buf *out)
 {
     struct ap_pair_setup *ps = &s->pair_setup;
+    bool ahead;
     ap_pair_setup_reset(ps);
-    ps->srp = ap_srp_start(SETUP_USERNAME, SETUP_CODE, NULL, NULL);
+    ps->srp = ahead_take(&s->server->srp_ahead);
+    ahead = ps->srp != NULL;
+    if (!ahead)
+        ps->srp = ap_srp_start(SETUP_USERNAME, SETUP_CODE, NULL, NULL);
     if (!ps->srp) {
         put_error(out, 1, "pair-setup", "SRP start failed");
         return;
@@ -80,7 +179,8 @@ static void setup_m2(struct ap_session *s, struct ap_buf *out)
     const uint8_t *b = ap_srp_public(ps->srp, &b_len);
     ap_tlv8_put(out, TLV_PUBLIC_KEY, b, b_len);
     ap_tlv8_put(out, TLV_SALT, ap_srp_salt(ps->srp), AP_SRP_SALT_BYTES);
-    LOGI(TAG, "pair-setup M1 -> M2: SRP-6a (3072-bit, SHA-512) started, salt and B sent");
+    LOGI(TAG, "pair-setup M1 -> M2: SRP-6a (3072-bit, SHA-512) started, salt and B sent (%s)",
+         ahead ? "computed ahead" : "computed now");
 }
 
 static void setup_m4(struct ap_session *s, const uint8_t *body, size_t len, struct ap_buf *out)
@@ -174,7 +274,7 @@ static void setup_m6(struct ap_session *s, const uint8_t *body, size_t len, stru
     ap_chacha_seal(key, nonce, NULL, 0, sub.data, plain_len, sub.data);
     put_state(out, 6);
     ap_tlv8_put(out, TLV_ENCRYPTED_DATA, sub.data, sub.len);
-    LOGI(TAG, "pair-setup M5 -> M6: controller %s paired and stored; our identity sent", id_text);
+    LOGI(TAG, "pair-setup M5 -> M6: the phone paired and stored; our identity sent");
 done:
     if (why)
         put_error(out, 6, "pair-setup", why);
@@ -286,7 +386,7 @@ static void verify_m4(struct ap_session *s, const uint8_t *body, size_t len, str
     if (!ap_pairing_find(s->server, id_text, ltpk)) {
         /* The phone remembers a pairing we have lost (new storage directory).
          * It reacts to this error by running pair-setup again. */
-        LOGW(TAG, "pair-verify: controller %s is not in the pairing store", id_text);
+        LOGW(TAG, "pair-verify: this phone is not in the pairing store");
         why = "unknown controller";
         goto done;
     }
@@ -300,7 +400,7 @@ static void verify_m4(struct ap_session *s, const uint8_t *body, size_t len, str
     pv->verified = true;
     snprintf(pv->controller_id, sizeof(pv->controller_id), "%s", id_text);
     put_state(out, 4);
-    LOGI(TAG, "pair-verify M3 -> M4: controller %s verified", id_text);
+    LOGI(TAG, "pair-verify M3 -> M4: the phone verified");
 done:
     if (why)
         put_error(out, 4, "pair-verify", why);
