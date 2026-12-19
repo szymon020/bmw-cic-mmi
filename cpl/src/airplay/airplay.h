@@ -113,7 +113,8 @@ struct airplay_config {
     /* Offer Opus in addition to LPCM for the low-latency audio: streams 100
      * (but "media") and 101, and the microphone. What the phone uses for Siri,
      * calls and prompts over Wi-Fi; over the cable LPCM is used (Apple's spec,
-     * Table 23-28). Off by default. */
+     * Table 23-28). 16 kHz where a microphone may come with the stream, 48 kHz
+     * for alerts and prompts. Off by default. */
     bool voice_opus;
     /* Offer buffered main audio (stream 103, AAC-LC at the entertainment rate,
      * "mainBufferedInfo" in /info, "mainBuffered" in enabledFeatures when the

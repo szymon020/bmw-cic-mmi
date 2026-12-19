@@ -218,15 +218,18 @@ static struct ap_pl *audio_format(int type, const char *audio_type, uint64_t out
  * 0x10000000 / 0x20000000 / 0x40000000 are Opus 16 / 24 / 48 kHz mono. The
  * masks are DiPlay's, with its Opus bits only when voice_opus is set (wireless
  * CarPlay). LPCM and Opus go in one entry and the phone takes the one for its
- * transport (Apple's spec at Table 23-28: "must be combined in a single entry"). Which
- * Opus rates are Apple's own sample's (AppleCarPlay_AppStub.c): 16 and 24 kHz
- * where a microphone may come with it, 48 kHz for alerts and prompts. 48 kHz is
- * left out of the first on purpose: the phone took it for Siri when LPCM was
- * offered up to 48, and the CIC's microphone and voice output run at 16 kHz. The voice streams keep
+ * transport (Apple's spec at Table 23-28: "must be combined in a single entry"). Opus
+ * is offered at 16 kHz where a microphone may come with it, the rate of the CIC's
+ * microphone and voice output, and at 48 kHz for alerts and prompts. Apple's own
+ * sample (AppleCarPlay_AppStub.c) also offers 24 kHz there, which the phone then
+ * takes for Siri; offered 16 kHz alone, it takes 16 kHz. The voice streams keep
  * DiPlay's PCM choice (mono 8/16/24/32 kHz plus mono at the entertainment
  * rate) rather than only 16 kHz, so the offer stays a subset of one already
  * seen to work; voice_qnx.c resamples any of them to the CIC's 16 kHz.
  * Each SETUP picks one bit, used for the stream and its microphone alike.
+ * Stream 101 (navigation prompts) is offered LPCM from 16 kHz up only: offered
+ * 8..48 kHz, a wired phone took 8 kHz stereo for every prompt, and speech cut
+ * to 4 kHz of bandwidth sounds thin on the CIC's 16 kHz navigation output.
  */
 static struct ap_pl *audio_formats(int entertainment_rate, bool microphone, bool main_buffered,
                                    bool main_high_aac, bool voice_opus)
@@ -234,17 +237,18 @@ static struct ap_pl *audio_formats(int entertainment_rate, bool microphone, bool
     bool hi = entertainment_rate == 48000;
     uint64_t pcm_stereo_mono = hi ? 49152 : 3072;  /* 48k or 44.1k, mono + stereo */
     uint64_t pcm_all = pcm_stereo_mono | 1020;     /* plus 8..32 kHz */
+    uint64_t pcm_prompt = pcm_all & ~(uint64_t)0xc; /* without 8 kHz */
     uint64_t pcm_mono = hi ? 16384 : 1024;
     uint64_t mic_pcm = pcm_mono | 340;             /* mono 8/16/24/32 kHz and the above */
     uint64_t aac = hi ? 8388608 : 4194304;
     uint64_t in_compat = microphone ? mic_pcm : 0;
-    uint64_t opus_voice = voice_opus ? 0x30000000 : 0;  /* 16, 24 kHz mono */
+    uint64_t opus_voice = voice_opus ? 0x10000000 : 0;  /* 16 kHz mono */
     uint64_t opus_alert = voice_opus ? 0x40000000 : 0;  /* 48 kHz mono */
     uint64_t in_voice = microphone ? mic_pcm | opus_voice : 0;
 
     struct ap_pl *list = ap_pl_array();
     ap_pl_append(list, audio_format(100, "compatibility", pcm_all, in_compat));
-    ap_pl_append(list, audio_format(101, "compatibility", pcm_all, 0));
+    ap_pl_append(list, audio_format(101, "compatibility", pcm_prompt, 0));
     ap_pl_append(list, audio_format(100, "default", pcm_all | opus_voice, in_voice));
     ap_pl_append(list, audio_format(100, "alert", pcm_all | opus_alert, 0));
     /* Media stays LPCM here: offering only AAC-LC for type 100 media causes iOS
@@ -252,7 +256,7 @@ static struct ap_pl *audio_formats(int entertainment_rate, bool microphone, bool
     ap_pl_append(list, audio_format(100, "media", pcm_all, 0));
     ap_pl_append(list, audio_format(100, "telephony", mic_pcm | opus_voice, in_voice));
     ap_pl_append(list, audio_format(100, "speechRecognition", mic_pcm | opus_voice, in_voice));
-    ap_pl_append(list, audio_format(101, "default", pcm_all | opus_alert, 0));
+    ap_pl_append(list, audio_format(101, "default", pcm_prompt | opus_alert, 0));
     /* MainHigh (102) media: LPCM stereo at the entertainment rate, plus AAC-LC
      * only when main_high_aac is set (over Wi-Fi, where the phone wants it). */
     ap_pl_append(list,

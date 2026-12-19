@@ -5,7 +5,7 @@
  *     16 kHz sample slot (CLOCK_MONOTONIC) at which the device will play its first sample; the capture thread
  *     takes, for each block it read, the samples of the slots that block was captured in (zeros where nothing
  *     played). The path from FABSDS to the speaker and back to FACBMIC is left to the canceller's filter.
- *   - the canceller (struct aec_ops): the car's own libsse.so in hands-free mode (aec_sse.c), opened when the
+ *   - the canceller (struct aec_ops): the car's own libsse.so in hands-free mode (aec_sse.c, aec_sse_fast.c), opened when the
  *     phone opens the microphone and run frame by frame on (mic, reference). */
 #ifndef CIC_AEC_H
 #define CIC_AEC_H
@@ -43,6 +43,8 @@ struct aec_ops {
     /* Logged with the microphone's 10 s line: what the canceller reports (ERLE, delay...); may be NULL. */
     void (*stats)(struct aec *a, char *buf, int cap);
     void (*close)(struct aec *a);
+    /* What open needs once, done ahead: it takes longer than the microphone's buffer lasts. May be NULL. */
+    void (*prepare)(void);
 };
 
 /* The car's libsse.so (aec_sse.c). */

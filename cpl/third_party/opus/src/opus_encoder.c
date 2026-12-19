@@ -1,3 +1,4 @@
+/* Modified for the CIC, not upstream libopus: the parts under OPUS_SH4_ASM (NOTICE, 6.). */
 /* Copyright (c) 2010-2011 Xiph.Org Foundation, Skype Limited
    Written by Jean-Marc Valin and Koen Vos */
 /*
@@ -31,6 +32,9 @@
 
 #include <stdarg.h>
 #include "celt.h"
+#if defined(OPUS_SH4_ASM)
+#include "sh4/celt_sh4.h"
+#endif
 #include "entenc.h"
 #include "modes.h"
 #include "API.h"
@@ -413,6 +417,13 @@ static void dc_reject(const opus_val16 *in, opus_int32 cutoff_Hz, opus_val16 *ou
 
    /* Approximates -round(log2(6.3*cutoff_Hz/Fs)) */
    shift=celt_ilog2(Fs/(cutoff_Hz*4));
+#if defined(OPUS_SH4_ASM)
+   if (channels==1 && len>0)
+   {
+      hp_mem[0] = celt_sh4_dc_reject(in, out, hp_mem[0], len, shift);
+      return;
+   }
+#endif
    for (c=0;c<channels;c++)
    {
       for (i=0;i<len;i++)

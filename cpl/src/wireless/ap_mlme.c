@@ -148,8 +148,8 @@ static size_t append_common_ies(const struct ap_mlme *ap, uint8_t *p, size_t cap
         hci |= 0x0042u; /* 40 MHz supported + Short GI 40M */
     put_le16(ht_cap + 0, hci);
     /* A-MPDU params: min spacing 4 us (5 << 2), max length exponent 0 = 8191 bytes. The RX FIFO is 16 KB
-     * (RXFF_BNDY 0x3eff) and is drained one MPDU per bulk IN transfer (rx_agg_enable 0), so an aggregate stays
-     * well under it while the USB side catches up. */
+     * (RXFF_BNDY 0x3eff) and is drained in bulk IN transfers of several packets each (rx_agg_enable), so an
+     * aggregate stays well under it while the USB side catches up. */
     ht_cap[2] = 0x14;
     ht_cap[3] = 0xff; /* MCS 0..7 supported (1SS) */
     p[o++] = 45;
@@ -544,10 +544,8 @@ static int refuse_other(struct ap_mlme *ap, const uint8_t *sta, uint64_t now_ms,
     ap->st.sta_refused++;
     if (memcmp(ap->refused_mac, sta, 6) != 0) {
         memcpy(ap->refused_mac, sta, 6);
-        LOGW(TAG, "%s from %02x:%02x:%02x:%02x:%02x:%02x refused (status 17): the phone "
-             "%02x:%02x:%02x:%02x:%02x:%02x is %s (last heard %llu ms ago); once per address, the radio line counts them",
-             what, sta[0], sta[1], sta[2], sta[3], sta[4], sta[5], ap->sta_mac[0], ap->sta_mac[1], ap->sta_mac[2],
-             ap->sta_mac[3], ap->sta_mac[4], ap->sta_mac[5], ap->sta_authorized ? "connected" : "in its handshake",
+        LOGW(TAG, "%s from another station refused (status 17): the phone is %s (last heard %llu ms ago); "
+             "once per address, the radio line counts them", what, ap->sta_authorized ? "connected" : "in its handshake",
              (unsigned long long)(now_ms - ap->last_sta_rx_ms));
     }
     return 1;
@@ -570,8 +568,7 @@ static void handle_auth(struct ap_mlme *ap, const uint8_t *mpdu, size_t len, uin
     put_le16(rsp + 28, status);
     (void)tx_mgmt(ap, rsp, 30);
     if (!refused)
-        LOGI(TAG, "Auth from %02x:%02x:%02x:%02x:%02x:%02x alg=%u -> status=%u", mpdu[10], mpdu[11],
-             mpdu[12], mpdu[13], mpdu[14], mpdu[15], (unsigned)alg, (unsigned)status);
+        LOGI(TAG, "Auth alg=%u -> status=%u", (unsigned)alg, (unsigned)status);
 }
 
 static void ba_free(struct ap_ba_rx *s)
@@ -675,8 +672,7 @@ static void handle_assoc_req(struct ap_mlme *ap, const uint8_t *mpdu, size_t len
     }
     char info[256];
     ap_mlme_format_assoc_info(&ap->sta_info, info, sizeof(info));
-    LOGI(TAG, "STA %02x:%02x:%02x:%02x:%02x:%02x %sassociated (AID=1); sent WPA2 M1; it said: %s", sta[0], sta[1],
-         sta[2], sta[3], sta[4], sta[5], reassoc ? "re" : "", info);
+    LOGI(TAG, "STA %sassociated (AID=1); sent WPA2 M1; it said: %s", reassoc ? "re" : "", info);
 }
 
 /* ---- receive Block Ack (IEEE 802.11 10.24.6, mac80211 agg-rx.c / rx.c reorder) ---- */
@@ -1064,10 +1060,9 @@ static void class3_from_nonassoc(struct ap_mlme *ap, const uint8_t *sta, const c
     (void)tx_mgmt(ap, frame, sizeof(frame));
     ap->st.class3_deauth++;
     if (!same)
-        LOGI(TAG, "%s from %02x:%02x:%02x:%02x:%02x:%02x, which is not associated (%s): Deauthentication, reason 7; "
+        LOGI(TAG, "%s from a station which is not associated (%s): Deauthentication, reason 7; "
              "once per address, the radio line counts them",
-             what, sta[0], sta[1], sta[2], sta[3], sta[4], sta[5],
-             ap->sta_assoc ? "another station is" : "a connection from before a restart?");
+             what, ap->sta_assoc ? "another station is" : "a connection from before a restart?");
 }
 
 void ap_mlme_rx_80211(struct ap_mlme *ap, const uint8_t *mpdu, size_t len,
@@ -1250,9 +1245,7 @@ void ap_mlme_tick(struct ap_mlme *ap, uint64_t now_ms)
         return;
     if (now_ms > ap->last_sta_rx_ms &&
         now_ms - ap->last_sta_rx_ms >= (uint64_t)ap->cfg.sta_idle_timeout_ms) {
-        LOGW(TAG, "STA %02x:%02x:%02x:%02x:%02x:%02x idle for %llu ms -> deauthenticating",
-             ap->sta_mac[0], ap->sta_mac[1], ap->sta_mac[2], ap->sta_mac[3], ap->sta_mac[4],
-             ap->sta_mac[5], (unsigned long long)(now_ms - ap->last_sta_rx_ms));
+        LOGW(TAG, "STA idle for %llu ms -> deauthenticating", (unsigned long long)(now_ms - ap->last_sta_rx_ms));
         deauth_sta(ap, 4u /* Disassociated due to inactivity */, AP_STA_GONE_IDLE);
         return;
     }

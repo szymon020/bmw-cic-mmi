@@ -120,7 +120,7 @@
 #define CPL_MSG_STATE_DISCONNECTED "iPhone disconnected"
 #define CPL_MSG_USB_RESTARTING "Restarting USB..."
 #define CPL_MSG_NO_IPHONE "No iPhone"
-#define CPL_MSG_MFI_MISSING "Corrupt Install"
+#define CPL_MSG_MFI_MISSING "Invalid Certificate" /* MFi identity missing or not matching */
 #define CPL_MSG_NO_DSP_ROUTE "No picture: no DSP route"
 #define CPL_MSG_AIRPLAY_ERROR "Connection error"
 #define CPL_MSG_IAP2_ERROR "Connection error"
@@ -138,7 +138,7 @@
 
 /* ---- Why a session ended (shown when it ends) ---- */
 #define CPL_MSG_RESULT_IAP2_ENDED "iPhone disconnected"
-#define CPL_MSG_RESULT_MFI_MISSING "Corrupt Install"
+#define CPL_MSG_RESULT_MFI_MISSING "Invalid Certificate"
 #define CPL_MSG_RESULT_NO_DSP_ROUTE "No DSP route"
 #define CPL_MSG_RESULT_AIRPLAY "CarPlay failed to start"
 #define CPL_MSG_RESULT_WL_DONGLE "Wi-Fi dongle failed"

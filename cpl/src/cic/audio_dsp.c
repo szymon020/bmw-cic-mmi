@@ -3,12 +3,14 @@
  * The stream rules live here; audio_dra300.c is the jitter buffer and writer that feeds decoder 3
  * (WAVE 48 kHz / 16 bit / 2 ch):
  *   - streams that play: LPCM 8..96 kHz mono or stereo, AAC-LC and AAC-ELD 44.1 / 48 kHz mono or stereo
- *     (decoded here, aac_dec.h). 48 kHz goes straight in, other rates are resampled to 48 kHz
- *     stereo; mono is doubled to stereo. Over the cable the phone sends its media as LPCM 48 kHz
+ *     (decoded here, aac_dec.h, but for stereo AAC-LC: below). 48 kHz goes straight in, other rates
+ *     are resampled to 48 kHz stereo; mono is doubled to stereo. Over the cable the phone sends its media as LPCM 48 kHz
  *     stereo big-endian S16 on stream 100 (audio.h), over Wi-Fi as AAC-LC on 102. AAC-ELD is the
  *     sound of AirPlay screen mirroring (CarPlay is never offered it). Everything else
  *     (Opus, > 2 ch) is dropped with one log line when it opens: decoder 3 takes WAVE only
  *     (dra300_pcm's guard);
+ *   - AAC-LC stereo at 44.1 / 48 kHz is decoded by decoder 3 itself: the stream's units go to it as they are
+ *     (dra_out_push_aac), and no decoder is made here; mono AAC-LC and AAC-ELD are decoded here (aac_dec.h);
  *   - one stream at a time owns the output. A stream that sends a packet takes it if nobody owns
  *     it, if the owner has sent nothing for OWNER_IDLE_US, or if it ranks higher: main audio 100
  *     (calls, Siri) over alt audio 101 (prompts) over media (102, 103, and 100/101 with audioType
@@ -55,7 +57,8 @@ struct audio_stream {
     char label[40];
     const char *codec;           /* for the log */
     int plays;                   /* 0: dropped (format) */
-    struct aac_dec *aac;         /* AAC-LC, AAC-ELD: the decoder; NULL: LPCM */
+    struct aac_dec *aac;         /* AAC-LC, AAC-ELD: the decoder; NULL: LPCM, or on_dsp */
+    int on_dsp;                  /* AAC-LC that the DSP decodes */
     int rate;
     int channels;
     int rank;                    /* higher takes the output from lower */
@@ -172,16 +175,21 @@ struct audio_stream *audio_stream_open(struct audio *a, const char *label, enum 
     s->channels = channels;
     if (codec == AUDIO_LPCM) {
         s->plays = (channels == 1 || channels == 2) && sample_rate >= PCM_RATE_MIN && sample_rate <= PCM_RATE_MAX;
+    } else if (codec == AUDIO_AAC_LC && channels == 2 && dra_out_takes_aac(a->dra, sample_rate)) {
+        s->plays = s->on_dsp = 1;
     } else if (codec == AUDIO_AAC_LC || codec == AUDIO_AAC_ELD) {
         s->aac = aac_dec_open(codec == AUDIO_AAC_LC ? AAC_DEC_LC : AAC_DEC_ELD, sample_rate, channels);
         s->plays = s->aac != NULL;
     }
-    if (s->plays && sample_rate != OUT_RATE && stream_alloc_resampler(s) != 0) {
+    if (s->plays && !s->on_dsp && sample_rate != OUT_RATE && stream_alloc_resampler(s) != 0) {
         stream_free_resampler(s);
         s->plays = 0;
         rs_failed = 1;
     }
-    if (s->plays)
+    if (s->on_dsp)
+        LOGI(TAG, "%s: %s %d Hz %d ch -> DRA300 as it is, decoded there (rank %d)", s->label, name,
+             sample_rate, channels, s->rank);
+    else if (s->plays)
         LOGI(TAG, "%s: %s %d Hz %d ch -> DRA300 as PCM S16 stereo (rank %d)%s%s%s", s->label, name, sample_rate,
              channels, s->rank, s->aac ? ", decoded on the SH4" : "", s->rs[0] ? ", resampled to 48000 Hz" : "",
              channels == 1 ? ", mono doubled" : "");
@@ -298,6 +306,13 @@ static size_t put_aac(struct audio_stream *s, const uint8_t *au, size_t len, int
     return out;
 }
 
+/* One access unit (au NULL: a lost one) for the DSP's decoder. Returns its length in 48 kHz frames. */
+static size_t put_unit(struct audio_stream *s, const uint8_t *au, size_t len)
+{
+    dra_out_push_aac(s->audio->dra, s->rate, au, len);
+    return (size_t)(AAC_DEC_FRAMES * OUT_RATE / s->rate);
+}
+
 /* a->lock held. s takes the output if the rules (top of the file) let it. 1: it has it. */
 static int take_output(struct audio_stream *s, uint64_t now)
 {
@@ -324,7 +339,7 @@ void audio_stream_packet(struct audio_stream *s, const uint8_t *data, size_t len
     s->packets++;
     if (!s->plays)
         return;
-    if (s->aac) {
+    if (s->aac || s->on_dsp) {
         if (!data || !len) {
             s->bad++;
             return;
@@ -354,8 +369,12 @@ void audio_stream_packet(struct audio_stream *s, const uint8_t *data, size_t len
                      (unsigned long)((now - s->last_us) / 1000), s->gaps);
             }
         }
-        out = s->aac ? put_aac(s, data, len, first) : put_lpcm(s, data, frames, first);
-        if (!s->frames && out)
+        out = s->on_dsp ? put_unit(s, data, len)
+              : s->aac  ? put_aac(s, data, len, first)
+                        : put_lpcm(s, data, frames, first);
+        if (!s->frames && out && s->on_dsp)
+            LOGI(TAG, "%s: first unit for the DRA300's decoder: %lu bytes", s->label, (unsigned long)len);
+        else if (!s->frames && out)
             LOGI(TAG, "%s: first PCM into the DRA300 FIFO: %lu bytes = %lu frames at %d Hz, first L/R %d %d", s->label,
                  (unsigned long)len, (unsigned long)out, OUT_RATE, first[0], first[1]);
         s->frames += out;
@@ -371,14 +390,14 @@ void audio_dsp_lost(struct audio_stream *s, unsigned count)
 {
     struct audio *a;
     int16_t first[2];
-    if (!s || !s->aac)
+    if (!s || (!s->aac && !s->on_dsp))
         return;
     a = s->audio;
     pthread_mutex_lock(&a->lock);
     if (a->owner == s) {
         s->concealed += count;
         while (count--)
-            s->frames += put_aac(s, NULL, 0, first);
+            s->frames += s->on_dsp ? put_unit(s, NULL, 0) : put_aac(s, NULL, 0, first);
     }
     pthread_mutex_unlock(&a->lock);
 }

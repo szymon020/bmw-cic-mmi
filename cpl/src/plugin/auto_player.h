@@ -61,6 +61,9 @@ struct AutoPlayer {
   // One request per tick; a pending ACK/deck never causes duplicate native sends.
   b.step(0,now);
   if(s.failed){fail(b,b.last_message(),now);return;}
+  // The show step was the last one: playing in the same tick. The next one can wait seconds in HmiMain's executor
+  // while the CIC starts, and the page with its keys would wait with it.
+  if(s.next()==CPL_OP_PLAYING){phase=AUTO_PLAYING;playing_since=now;b.message(CPL_MSG_PLAYER_STARTED);return;}
   switch(s.next()) {
    case CPL_OP_AUDIO:b.message(CPL_MSG_PLAYER_AUDIO);break;
    case CPL_OP_SHOW:b.message(CPL_MSG_PLAYER_PICTURE);break;

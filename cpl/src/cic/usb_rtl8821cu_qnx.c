@@ -18,7 +18,11 @@
 
 #ifdef __QNX__
 
+#ifdef CP_USBDI_H /* the host tests' fake io-usb */
+#include CP_USBDI_H
+#else
 #include <sys/usbdi.h>
+#endif
 
 #define VID_TPLINK 0x2357u
 #define PID_T2UB_NANO 0x013cu
@@ -457,13 +461,14 @@ struct cp_rtl_qnx {
     struct bt_hci_usb bt;
     struct usbd_device *wlan_dev;
     struct usbd_pipe *wlan_ctl;
-    pthread_mutex_t wlan_ctl_lock;
+    /* WLAN registers and HCI commands both go over the device's control endpoint 0, through a pipe each: one transfer
+     * at a time. Only ctl_xfer takes it, for one transfer (at most CTL_TIMEOUT_MS). */
+    pthread_mutex_t ctl_lock;
     struct rtl_pipe *wlan_in;
     struct rtl_pipe *wlan_out[RTL_USB_MAX_OUT_EPS];
 
     struct usbd_device *bt_dev;
     struct usbd_pipe *bt_ctl;
-    pthread_mutex_t bt_ctl_lock;
     struct rtl_pipe *bt_evt;
     uint8_t evt[257 + 64]; /* an HCI event being put together from bt_evt's packets */
     size_t evt_len;
@@ -477,7 +482,7 @@ static int qnx_reg_read(struct rtl_usb *u, uint16_t addr, uint8_t len, uint32_t 
     uint8_t b[4] = {0, 0, 0, 0};
     if (len < 1 || len > 4)
         return -1;
-    if (ctl_xfer(r->wlan_ctl, &r->wlan_ctl_lock, 0xc0u, 0x05u, addr, 0, b, len) != 0)
+    if (ctl_xfer(r->wlan_ctl, &r->ctl_lock, 0xc0u, 0x05u, addr, 0, b, len) != 0)
         return -1;
     *val = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
     return 0;
@@ -489,7 +494,7 @@ static int qnx_reg_write(struct rtl_usb *u, uint16_t addr, uint8_t len, uint32_t
     uint8_t b[4] = {(uint8_t)val, (uint8_t)(val >> 8), (uint8_t)(val >> 16), (uint8_t)(val >> 24)};
     if (len < 1 || len > 4)
         return -1;
-    return ctl_xfer(r->wlan_ctl, &r->wlan_ctl_lock, 0x40u, 0x05u, addr, 0, b, len);
+    return ctl_xfer(r->wlan_ctl, &r->ctl_lock, 0x40u, 0x05u, addr, 0, b, len);
 }
 
 static int qnx_wlan_out(struct rtl_usb *u, int ep_idx, const uint8_t *data, size_t len)
@@ -509,7 +514,7 @@ static int qnx_wlan_in(struct rtl_usb *u, uint8_t *buf, size_t cap, int timeout_
 static int qnx_bt_cmd(struct bt_hci_usb *u, const uint8_t *cmd, size_t len)
 {
     struct cp_rtl_qnx *r = (struct cp_rtl_qnx *)((char *)u - offsetof(struct cp_rtl_qnx, bt));
-    return ctl_xfer(r->bt_ctl, &r->bt_ctl_lock, 0x20u, 0x00u, 0, 0, (uint8_t *)cmd, (uint16_t)len);
+    return ctl_xfer(r->bt_ctl, &r->ctl_lock, 0x20u, 0x00u, 0, 0, (uint8_t *)cmd, (uint16_t)len);
 }
 
 static int qnx_bt_evt(struct bt_hci_usb *u, uint8_t *buf, size_t cap, int timeout_ms)
@@ -673,8 +678,7 @@ struct cp_rtl_qnx *cp_rtl_qnx_open(int64_t deadline_ms, int (*cancelled)(void),
         conn_put();
         return NULL;
     }
-    pthread_mutex_init(&r->wlan_ctl_lock, NULL);
-    pthread_mutex_init(&r->bt_ctl_lock, NULL);
+    pthread_mutex_init(&r->ctl_lock, NULL);
     g_open_gone = 0;
     g_open_dev = wlan_in;
     g_has_open = 1;
@@ -792,8 +796,7 @@ void cp_rtl_qnx_close(struct cp_rtl_qnx *r)
     if (r->wlan_dev)
         usbd_detach(r->wlan_dev);
 
-    pthread_mutex_destroy(&r->bt_ctl_lock);
-    pthread_mutex_destroy(&r->wlan_ctl_lock);
+    pthread_mutex_destroy(&r->ctl_lock);
     free(r);
     conn_put();
 }

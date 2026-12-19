@@ -1,3 +1,4 @@
+/* Modified for the CIC, not upstream libopus: the parts under OPUS_SH4_ASM (NOTICE, 6.). */
 /***********************************************************************
 Copyright (c) 2006-2011, Skype Limited. All rights reserved.
 Redistribution and use in source and binary forms, with or without
@@ -31,6 +32,9 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "SigProc_FIX.h"
 #include "celt_lpc.h"
+#if defined(OPUS_SH4_ASM)
+#include "sh4/silk_sh4.h"
+#endif
 
 /*******************************************/
 /* LPC analysis filter                     */
@@ -79,6 +83,17 @@ void silk_LPC_analysis_filter(
     }
 #else
     (void)arch;
+#if defined(OPUS_SH4_ASM)
+    if( d <= SILK_MAX_ORDER_LPC && d < len ) {
+        opus_int16 Brev[ SILK_MAX_ORDER_LPC ];
+        for( j = 0; j < d; j++ ) {
+            Brev[ j ] = B[ d - 1 - j ];
+        }
+        silk_sh4_lpc_analysis( out + d, in, Brev, len - d, d );
+        silk_memset( out, 0, d * sizeof( opus_int16 ) );
+        return;
+    }
+#endif
     for( ix = d; ix < len; ix++ ) {
         in_ptr = &in[ ix - 1 ];
 

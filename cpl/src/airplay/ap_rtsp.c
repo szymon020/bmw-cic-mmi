@@ -22,6 +22,13 @@ static void copy_trimmed(char *dst, size_t dst_len, const char *start, const cha
     dst[n] = 0;
 }
 
+const char *ap_rtsp_log_path(const struct ap_rtsp_msg *msg)
+{
+    const char *host = strstr(msg->path, "://");
+    const char *path = host ? strchr(host + 3, '/') : msg->path;
+    return path ? path : "/";
+}
+
 const char *ap_rtsp_header(const struct ap_rtsp_msg *msg, const char *lower_name)
 {
     /* Like the HashMap in RtspMessage, a repeated header keeps its last value. */

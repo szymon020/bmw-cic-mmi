@@ -177,8 +177,9 @@ struct ap_mlme {
     struct ap_mlme_stats st;
 };
 
-/* Every this many unicast data frames, one asks the firmware for a TX report. */
-#define AP_TX_REPORT_EVERY 4u
+/* Every this many unicast data frames, one asks the firmware for a TX report. The report comes back as a bulk IN
+ * transfer of its own and feeds only the radio line's counters, so a sample is enough. */
+#define AP_TX_REPORT_EVERY 32u
 
 void ap_mlme_init(struct ap_mlme *ap, const struct ap_mlme_cfg *cfg, const struct ap_mlme_ops *ops);
 /* Frees what ap_mlme_init and BA sessions allocated (the STA is dropped without a frame). */

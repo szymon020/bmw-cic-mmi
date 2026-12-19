@@ -23,7 +23,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -54,6 +53,11 @@
 #define OPUS_SILENCE_PEAK 32                  /* ... decoded from Opus: zeros come out as up to 11 (noise fill) */
 #define VQ_CONCEAL_MAX 5                      /* lost Opus packets filled in a row (100 ms); libopus fades them out */
 #define VQ_HOLD_MS 1500                       /* silence within this of sound is queued */
+/* What waited for its connection (Siri's waiting sound before 0x31) or came in a burst is heard late, and so is all
+ * that follows. A stream holding more than LATE_SAMPLES catches up in its pauses: only their first PAUSE_SAMPLES are
+ * queued. Sound is never dropped for it. A call has its own limit (CALL_RING_MAX). */
+#define LATE_SAMPLES (VQ_RATE / 2)
+#define PAUSE_SAMPLES (VQ_RATE / 5)
 #define BUSY_HOLD_MS 500                      /* busy held this long after sound on an open
                                                  stream (CPPlugin adds its own 4 s) */
 #define INPUT_IDLE_MS 150                     /* no packet queued for this long: phrase over */
@@ -62,7 +66,9 @@
 /* A call (a telephony stream on FABSDS) plays without a break: its silence is queued like its sound, and FABSDS is
  * never let run dry or stopped between phrases. Stopping/restarting (which re-adds the 0.35 s prebuffer) or
  * underrunning shifts the acoustic echo delay abruptly and makes the echo canceller lose lock; keeping playback
- * continuous lets the reference advance sample by sample so the echo stays where the tracker found it. */
+ * continuous lets the reference advance sample by sample so the echo stays where the tracker found it.
+ * The same while the phone has the microphone open for Siri, once something has played: Siri's silence is not queued,
+ * so FABSDS is given silence between the phrases, and each new phrase waits for its prebuffer behind it. */
 #define CALL_LOW_MS 64                        /* FABSDS holds less, nothing to write: a fragment of silence */
 #define CALL_RING_MAX (VQ_RATE * 15 / 100)    /* FABSDS and the ring holding this beyond the prebuffer (a burst
                                                  after a stall, a faster phone clock): the ring dropped to it */
@@ -102,12 +108,27 @@
  * the echo delay tracker (aec_delay.c) follows it so aec_run reads the reference at the right lag. */
 #define TL_SETTLE_SLOTS VQ_RATE                /* 1 s */
 #define AEC_FRAME_MAX 1024
+#ifndef AEC_PREPARE_MS                        /* the host test has its own */
+#define AEC_PREPARE_MS 60000                  /* the canceller is prepared this long after the start, which is busy enough,
+                                                 unless a call comes first */
+#endif
 #define AEC_REF_ACTIVE 64                     /* a reference frame with a peak above this has something to cancel */
 /* Lead margin placed ahead of the tracked echo bulk delay inside the canceller's filter (the cabin echo path
  * peaks ~27 ms after its bulk delay, with significant tail energy past 64 ms). */
 #define ECHO_PRE_SAMPLES (AEC_RATE * 16 / 1000)
 #define ECHO_JUMP_SAMPLES (AEC_RATE * 40 / 1000)    /* a move this big is made at once (first lock, a placement) */
 #define ECHO_SLEW_SAMPLES 4                          /* smaller ones this many samples per mic block (~16 ms) */
+/* Siri does not go through the canceller: that costs about a quarter of the SH4, which a wireless Siri request does not
+ * leave free. Siri would hear itself, so while its voice is heard in the car the phone is sent silence instead of the
+ * microphone (siri_mute): talking over Siri is not heard, the voice key still interrupts it.
+ * The echo's level does not tell it from the user's voice (it can be the louder one), so the time alone decides: from
+ * the moment the sound plays until SAID_TAIL after it, as the echo comes up to ~480 ms later and rings on.
+ * Only speech counts, sound of SAID_MIN or more with no gap over SAID_GAP: Siri's waiting sound (~0.64 s) plays while the
+ * phone listens already, and the user's first words must not be lost to it. The sound is known before its echo comes, so
+ * little or nothing of the first SAID_MIN gets through. A call always goes through the canceller. */
+#define SAID_MIN (VQ_RATE * 8 / 10)
+#define SAID_GAP (VQ_RATE / 2)
+#define SAID_TAIL (VQ_RATE * 65 / 100)
 
 struct timeline {
     uint64_t next;                            /* slot after the last block; 0 = none yet */
@@ -310,7 +331,8 @@ struct vq_dev_ops {
     void (*drain_close)(struct vq_dev *d);
     void (*close)(struct vq_dev *d);
     /* Playback: plays out (drain) or drops what the device holds and leaves it open and ready for the next
-     * write. 0, or -1 (the caller closes it). */
+     * write. Capture: stops it and drops what it holds, leaving it open and prepared as after open (the next
+     * read starts it again). 0, or -1. */
     int (*rest)(struct vq_dev *d, int drain);
     /* Frames in the device's queue: playback, written and not played yet; capture, captured and not read yet.
      * -1 if it cannot say. For the echo canceller's reference timeline. */
@@ -693,6 +715,10 @@ static int qnx_rest(struct vq_dev *d, int drain)
     int i;
     if (!d->h)
         return -1;
+    if (d->capture) {
+        A.flush((snd_pcm_t *)d->h, SND_PCM_CHANNEL_CAPTURE);
+        return A.prepare((snd_pcm_t *)d->h, SND_PCM_CHANNEL_CAPTURE) < 0 ? -1 : 0;
+    }
     for (i = 0; drain && i < 50; i++) {
         snd_pcm_channel_status_t st;
         memset(&st, 0, sizeof(st));
@@ -793,6 +819,7 @@ struct voice_stream {
     int conv_cap;
     int16_t *ring;                 /* RING_SAMPLES, g_v.lock */
     unsigned head, count;
+    unsigned quiet;                /* samples of silence since the last sound */
     uint64_t last_sound_us, last_enq_us;
     int heard;
     unsigned long packets, silent, overflow, played, expired;
@@ -964,6 +991,7 @@ static void stream_pcm(struct voice_stream *s, int n)
         return;
     }
     if (loud) {
+        s->quiet = 0;
         s->last_sound_us = now;
         if (!s->heard) {
             s->heard = 1;
@@ -971,7 +999,10 @@ static void stream_pcm(struct voice_stream *s, int n)
         }
     }
     if (loud || s->telephony || (s->last_sound_us && now - s->last_sound_us < VQ_HOLD_MS * 1000u)) {
-        ring_put(s, s->conv, (unsigned)n);
+        if (loud || s->telephony || s->count <= LATE_SAMPLES || s->quiet < PAUSE_SAMPLES)
+            ring_put(s, s->conv, (unsigned)n);   /* else a pause left out to catch up (LATE_SAMPLES) */
+        if (!loud && s->quiet < PAUSE_SAMPLES)
+            s->quiet += (unsigned)n;
         s->last_enq_us = now;
     } else {
         s->silent++;
@@ -992,7 +1023,7 @@ void voice_stream_packet(struct voice_stream *s, const uint8_t *data, size_t len
     s->packets++;
     if (s->opus) {
         n = cp_opus_decode(s->opus, data, len, s->conv, s->conv_cap);
-        if (n < 0 && s->bad++ == 0)
+        if (n <= 0 && s->bad++ == 0)
             LOGW(TAG, "%s: packet %lu (%zu bytes) is not Opus, dropped", s->label, s->packets, len);
     } else {
         if (len > (size_t)PKT_FRAMES_MAX * 2u * (unsigned)s->channels)
@@ -1212,6 +1243,47 @@ static void qr_text(const struct qrange *r, char *buf, int cap)
 #undef QR_MS
 }
 
+/* Siri's speech on FABSDS (SAID_MIN), on the slot timeline (aec.h): written by its playback thread, read by the capture
+ * thread. */
+static struct {
+    pthread_mutex_t lock;
+    uint64_t run, end;             /* the sound being written: its start, and the end of the last of it; 0 = none */
+    uint64_t from, to;             /* the last sound long enough to be speech; to = 0: none */
+} g_said = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+/* n samples that play from slot on. */
+static void said_put(uint64_t slot, const int16_t *s, int n)
+{
+    if (vq_peak(s, n) <= AEC_REF_ACTIVE)
+        return;
+    pthread_mutex_lock(&g_said.lock);
+    if (!g_said.end || slot > g_said.end + SAID_GAP)
+        g_said.run = slot;
+    g_said.end = slot + (uint64_t)n;
+    if (g_said.end >= g_said.run + SAID_MIN) {
+        g_said.from = g_said.run;
+        g_said.to = g_said.end;
+    }
+    pthread_mutex_unlock(&g_said.lock);
+}
+
+/* 1 if the microphone can have heard Siri's speech in the n samples captured from slot on. */
+static int said_heard(uint64_t slot, int n)
+{
+    int heard;
+    pthread_mutex_lock(&g_said.lock);
+    heard = g_said.to && slot + (uint64_t)n > g_said.from && slot < g_said.to + SAID_TAIL;
+    pthread_mutex_unlock(&g_said.lock);
+    return heard;
+}
+
+static void said_reset(void)
+{
+    pthread_mutex_lock(&g_said.lock);
+    g_said.run = g_said.end = g_said.from = g_said.to = 0;
+    pthread_mutex_unlock(&g_said.lock);
+}
+
 static void *play_main(void *arg)
 {
     struct vq_dev dev;
@@ -1220,6 +1292,7 @@ static void *play_main(void *arg)
     unsigned long frags = 0, starves = 0;
     unsigned long fills = 0, trimmed = 0;   /* a call: fragments of silence written, samples dropped (CALL_LOW_MS) */
     uint64_t wrote_at = 0;
+    int gap = 0;                   /* Siri's microphone open: silence is being written between two phrases */
     /* a call's 10 s line: since call_at, fills and xruns then, FABSDS's queue after each write (samples) */
     uint64_t call_at = 0;
     unsigned long call_fills = 0, call_xruns = 0, call_trimmed = 0;
@@ -1250,12 +1323,13 @@ static void *play_main(void *arg)
         struct voice_stream *dead = NULL, *s;
         struct survey sv;
         uint64_t now = now_us();
-        int conn = o->conn, fill;
+        int conn = o->conn, fill, siri;
         pthread_mutex_lock(&g_v.lock);
         survey_locked(o, now, conn, &sv, &dead);
         pthread_mutex_unlock(&g_v.lock);
         reap(dead);
         o->busy = sv.busy || open;
+        siri = sds && g_v.mic_open && !sv.call;
 
         if (!open) {
             if (!g_v.capture_want)
@@ -1292,7 +1366,7 @@ static void *play_main(void *arg)
                     pthread_mutex_unlock(&g_v.lock);
                     LOGI(TAG, "%s playing: %u ms queued%s", o->name, sv.avail * 1000u / VQ_RATE,
                          sv.idle ? " (whole phrase)" : "");
-                    need_prebuf = 0;
+                    need_prebuf = gap = 0;
                     starved_since = empty_since = 0;
                     frags = fills = trimmed = 0;
                     wrote_at = now;
@@ -1337,21 +1411,26 @@ static void *play_main(void *arg)
             }
             need_prebuf = 0;
         }
+        /* Siri's next phrase after silence: its prebuffer first (or all of it), the silence goes on meanwhile. */
+        if (gap && (!siri || sv.avail >= PREBUF_SAMPLES || (sv.avail > 0 && sv.idle)))
+            gap = 0;
         fill = 0;
-        /* A call: FABSDS about to run dry is given silence rather than an underrun (CALL_LOW_MS). Asked at most every
-         * 16 ms: a device that took a fragment that recently is not empty. */
-        if (sds && sv.call && sv.avail < (unsigned)frag_n && now - wrote_at >= 16000u) {
+        /* A call or Siri: FABSDS about to run dry is given silence rather than an underrun (CALL_LOW_MS). Asked at
+         * most every 16 ms: a device that took a fragment that recently is not empty. */
+        if (((sds && sv.call) || siri) && (gap || sv.avail < (unsigned)frag_n) && now - wrote_at >= 16000u) {
             int q = g_dev_ops->queued(&dev);
             fill = q >= 0 && q < VQ_RATE * CALL_LOW_MS / 1000;
+            if (fill && siri && sv.avail == 0 && sv.idle)
+                gap = 1;
         }
-        if (sv.avail >= (unsigned)frag_n || (sv.avail > 0 && sv.idle) || fill) {
+        if ((!gap && (sv.avail >= (unsigned)frag_n || (sv.avail > 0 && sv.idle))) || fill) {
             int i;
             int held_q = sds && sv.call ? g_dev_ops->queued(&dev) : -1;
             fills += (unsigned long)fill;
             memset(acc, 0, sizeof(int32_t) * (size_t)frag_n);
             pthread_mutex_lock(&g_v.lock);
             for (s = g_v.streams; s; s = s->next) {
-                if (s->out != o->index)
+                if (s->out != o->index || gap)
                     continue;
                 /* A call: more than the prebuffer and CALL_RING_MAX in FABSDS and the ring together is dropped
                  * from the ring, oldest first, down to the prebuffer (at least a fragment kept to write now). */
@@ -1388,6 +1467,7 @@ static void *play_main(void *arg)
                 uint64_t slot = tl_place(&ref_tl, ns + (uint64_t)(q > frag_n ? q - frag_n : 0), q >= 0, frag_n,
                                          dev.xruns);
                 aec_ref_put(slot, frag, frag_n, ns);
+                said_put(slot, frag, frag_n);
                 if (sv.call) {
                     struct vq_qstat qs;
                     if (!call_at) {
@@ -1417,7 +1497,9 @@ static void *play_main(void *arg)
             }
             continue;
         }
-        if (sv.avail == 0 && sv.idle) {
+        if (siri && (gap || (sv.avail == 0 && sv.idle))) {
+            empty_since = starved_since = 0;    /* between Siri's phrases: kept running until the microphone closes */
+        } else if (sv.avail == 0 && sv.idle) {
             if (!empty_since)
                 empty_since = now;
             if (now - empty_since >= CLOSE_IDLE_MS * 1000u) {
@@ -1429,7 +1511,7 @@ static void *play_main(void *arg)
                 need_prebuf = 1;
                 LOGI(TAG, "%s played out: %lu fragments in %lu ms, %lu underruns, "
                           "%lu rebuffers, echo reference placed again after %lu xruns (locked, the queue said "
-                          "%+ld..%+ld ms from it); a call: %lu fragments of silence for a FABSDS about to run "
+                          "%+ld..%+ld ms from it); a call or Siri: %lu fragments of silence for a FABSDS about to run "
                           "dry, %lu ms dropped behind a full one", o->name,
                      frags, (unsigned long)((now - opened_at) / 1000u), dev.xruns, starves, ref_tl.resyncs,
                      slots_ms(ref_tl.err_min), slots_ms(ref_tl.err_max), fills, trimmed * 1000ul / VQ_RATE);
@@ -1480,177 +1562,17 @@ struct mic_state {
     double aec_e_mic, aec_e_out;   /* energy of the frames with far-end sound, before and after */
     uint64_t aec_us;               /* time spent in process */
     struct timeline cap_tl;        /* where each FACBMIC block was captured (cap_main) */
-    int16_t *rec;                  /* a call recorded (aecrec.on): mic, reference, output per sample; NULL = not */
-    unsigned long rec_n, rec_cap;  /* samples per channel */
     struct aec_delay *dt;          /* where the echo is (aec_delay.h): fed the raw mic and the reference as placed */
     int16_t *ref_raw;              /* the reference as placed, for the tracker */
     int ref_shift;                 /* samples the reference is read earlier than placed (negative: later) */
     unsigned long shift_jumps;
+    int mute;                      /* Siri without the canceller: silence while its speech is heard (SAID_MIN) */
+    int muted;                     /* ... the last block was */
     int echo_kept;                 /* this call's echo kept for the next call (echo_keep): 1 = kept, 2 = also to save */
 };
 
 /* The canceller used; the host tests put a fake one here. */
 static const struct aec_ops *g_aec_ops = &aec_sse_ops;
-
-static int aec_wanted(void)
-{
-#ifdef __QNX__
-    return access(CPL_AEC_OFF, F_OK) != 0;
-#else
-    return 1;
-#endif
-}
-
-/* ---- calls recorded for the canceller's analysis (CPL_AEC_REC_ON: one, CPL_AEC_REC_ALL: each) ----
- * Kept in RAM while the call runs (90 s, 8.6 MB at most), written by a thread of its own when the canceller stops, so
- * neither audio thread waits on the disk. 3 channels at AEC_RATE: the raw mic, the reference as the canceller read it,
- * the canceller's output. Then CPL_AEC_REC_ON is deleted (one call); CPL_AEC_REC_ALL is kept. */
-#define REC_MAX_S 90
-#define REC_CH 3
-#define REC_KEEP 8                 /* recordings waiting in the log directory for the stick: no more are made */
-static const char *g_rec_switch = CPL_AEC_REC_ON;   /* the host test points these elsewhere */
-static const char *g_rec_all = CPL_AEC_REC_ALL;
-static const char *g_rec_dir = CPL_LOGDIR;
-
-struct rec_job {
-    int16_t *buf;
-    unsigned long n;
-    char path[160];
-};
-
-static void put_le(uint8_t *p, uint32_t v, int bytes)
-{
-    int i;
-    for (i = 0; i < bytes; i++)
-        p[i] = (uint8_t)(v >> (8 * i));
-}
-
-static int rec_write(const char *path, const int16_t *buf, unsigned long n)
-{
-    uint8_t h[44];
-    uint32_t data = (uint32_t)(n * REC_CH * 2);
-    FILE *f = fopen(path, "wb");
-    if (!f)
-        return -1;
-    memcpy(h, "RIFF", 4);
-    put_le(h + 4, 36 + data, 4);
-    memcpy(h + 8, "WAVEfmt ", 8);
-    put_le(h + 16, 16, 4);
-    put_le(h + 20, 1, 2);                              /* PCM */
-    put_le(h + 22, REC_CH, 2);
-    put_le(h + 24, AEC_RATE, 4);
-    put_le(h + 28, AEC_RATE * REC_CH * 2, 4);
-    put_le(h + 32, REC_CH * 2, 2);
-    put_le(h + 34, 16, 2);
-    memcpy(h + 36, "data", 4);
-    put_le(h + 40, data, 4);
-    int ok = fwrite(h, 1, sizeof(h), f) == sizeof(h);
-    unsigned long i;
-    for (i = 0; ok && i < n * REC_CH; i++) {           /* little endian whatever the host */
-        uint8_t s[2] = {(uint8_t)buf[i], (uint8_t)((uint16_t)buf[i] >> 8)};
-        ok = fwrite(s, 1, 2, f) == 2;
-    }
-    if (fclose(f) != 0)
-        ok = 0;
-    return ok ? 0 : -1;
-}
-
-static void *rec_main(void *arg)
-{
-    struct rec_job *j = arg;
-    if (rec_write(j->path, j->buf, j->n) == 0)
-        LOGI(TAG, "call recording written: %s (%lu ms; channels: mic, reference, canceller output)", j->path,
-             j->n * 1000u / AEC_RATE);
-    else
-        LOGE(TAG, "call recording %s not written (errno %d)", j->path, errno);
-    free(j->buf);
-    free(j);
-    return NULL;
-}
-
-/* The first free aecrec-<n>.wav in g_rec_dir (n from 1), or -1 if REC_KEEP are there already. */
-static int rec_free_slot(char *path, size_t size)
-{
-    int k, have = 0, first = -1;
-    for (k = 1; k < 100; k++) {
-        snprintf(path, size, "%s/aecrec-%d.wav", g_rec_dir, k);
-        if (access(path, F_OK) == 0)
-            have++;
-        else if (first < 0)
-            first = k;
-    }
-    if (have >= REC_KEEP || first < 0)
-        return -1;
-    snprintf(path, size, "%s/aecrec-%d.wav", g_rec_dir, first);
-    return first;
-}
-
-static void rec_begin(struct mic_state *m)
-{
-    char path[160];
-    const char *sw = access(g_rec_switch, F_OK) == 0 ? g_rec_switch : access(g_rec_all, F_OK) == 0 ? g_rec_all : NULL;
-    if (!sw)
-        return;
-    if (rec_free_slot(path, sizeof(path)) < 0) {
-        LOGW(TAG, "call not recorded (%s): %d recordings already wait in %s for the stick", sw, REC_KEEP, g_rec_dir);
-        return;
-    }
-    m->rec_cap = (unsigned long)REC_MAX_S * AEC_RATE;
-    m->rec = malloc(sizeof(int16_t) * REC_CH * m->rec_cap);
-    m->rec_n = 0;
-    if (!m->rec)
-        LOGW(TAG, "call recording: no memory for %d s", REC_MAX_S);
-    else
-        LOGI(TAG, "recording this call for the echo canceller (%s): up to %d s", sw, REC_MAX_S);
-}
-
-/* One canceller frame: which = 0 mic, 1 reference (before process), 2 output (after). */
-static void rec_put(struct mic_state *m, int which, const int16_t *s, int n)
-{
-    int i;
-    if (!m->rec)
-        return;
-    for (i = 0; i < n && m->rec_n + (unsigned long)i < m->rec_cap; i++)
-        m->rec[(m->rec_n + (unsigned long)i) * REC_CH + (unsigned long)which] = s[i];
-    if (which == 2)
-        m->rec_n += (unsigned long)i;
-}
-
-static void rec_finish(struct mic_state *m)
-{
-    struct rec_job *j;
-    pthread_t t;
-    pthread_attr_t a;
-    if (!m->rec)
-        return;
-    j = calloc(1, sizeof(*j));
-    if (!m->rec_n || !j) {
-        free(m->rec);
-        free(j);
-        m->rec = NULL;
-        return;
-    }
-    (void)mkdir(g_rec_dir, 0755);
-    if (rec_free_slot(j->path, sizeof(j->path)) < 0) {   /* filled while this call ran: not with this build */
-        LOGW(TAG, "call recording dropped: %d recordings already wait in %s", REC_KEEP, g_rec_dir);
-        free(m->rec);
-        free(j);
-        m->rec = NULL;
-        return;
-    }
-    j->buf = m->rec;
-    j->n = m->rec_n;
-    m->rec = NULL;
-    if (unlink(g_rec_switch) == 0)
-        LOGI(TAG, "call recorded (%lu ms): %s deleted, the next call is not", j->n * 1000u / AEC_RATE, g_rec_switch);
-    else if (access(g_rec_all, F_OK) == 0)
-        LOGI(TAG, "call recorded (%lu ms): %s stays, the next call is too", j->n * 1000u / AEC_RATE, g_rec_all);
-    pthread_attr_init(&a);
-    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&t, &a, rec_main, j) != 0)
-        rec_main(j);                                   /* no thread: write it here */
-    pthread_attr_destroy(&a);
-}
 
 /* Initial reference lag (ref_shift, samples) for a new call: seeded from the previous call's early echo delay
  * so libsse converges within a few seconds instead of waiting for the tracker to lock from 0 ms. The echo delay
@@ -1721,7 +1643,6 @@ static void aec_stop(struct mic_state *m)
 {
     echo_keep(m);
     echo_save(m);
-    rec_finish(m);
     if (m->aec)
         g_aec_ops->close(m->aec);
     m->aec = NULL;
@@ -1742,19 +1663,22 @@ static void aec_stats_reset(struct mic_state *m)
     m->aec_us = 0;
 }
 
-/* At the start of an uplink. */
-static void aec_start(struct mic_state *m)
+/* At the start of an uplink; siri: not a call, no canceller (siri_mute). */
+static void aec_start(struct mic_state *m, int siri)
 {
     uint64_t t0 = now_us();
     aec_stop(m);
     aec_stats_reset(m);
     echo_load();
+    m->mute = m->muted = 0;
     m->ref_shift = g_echo_shift;
     m->shift_jumps = 0;
     m->echo_kept = 0;
     tl_report_reset(&m->cap_tl);
-    if (!aec_wanted()) {
-        LOGI(TAG, "echo canceller off (aec.off exists): the microphone is sent as it is");
+    if (siri) {
+        m->mute = 1;
+        LOGI(TAG, "Siri: the microphone is silent while Siri's speech plays and %d ms after (no echo canceller)",
+             SAID_TAIL * 1000 / VQ_RATE);
         return;
     }
     m->aec = g_aec_ops->open();
@@ -1780,7 +1704,6 @@ static void aec_start(struct mic_state *m)
     LOGI(TAG, "echo canceller %s on: %d Hz, %d samples per frame, opened in %lu ms; reference read %+d ms (%s)",
          g_aec_ops->name, AEC_RATE, m->aec_frame, (unsigned long)((now_us() - t0) / 1000u),
          -m->ref_shift * 1000 / AEC_RATE, g_echo_from);
-    rec_begin(m);
 }
 
 static double energy(const int16_t *s, int n)
@@ -1850,8 +1773,6 @@ static void aec_run(struct mic_state *m, int16_t *mono, int n, uint64_t slot)
         i += k;
         if (m->aec_in == F) {
             int16_t *out = m->aec_out + m->aec_outn;
-            rec_put(m, 0, m->aec_mic, F);   /* before process: it may write into its inputs */
-            rec_put(m, 1, m->aec_ref, F);
             uint64_t t0 = now_us();
             if (g_aec_ops->process(m->aec, m->aec_mic, m->aec_ref, out) != 0) {
                 LOGW(TAG, "echo canceller %s failed after %lu frames: off for this uplink", g_aec_ops->name,
@@ -1860,7 +1781,6 @@ static void aec_run(struct mic_state *m, int16_t *mono, int n, uint64_t slot)
                 return;            /* mono goes on as it is */
             }
             m->aec_us += now_us() - t0;
-            rec_put(m, 2, out, F);
             m->aec_frames++;
             if (vq_peak(m->aec_ref, F) > AEC_REF_ACTIVE) {
                 m->aec_far++;
@@ -1874,6 +1794,19 @@ static void aec_run(struct mic_state *m, int16_t *mono, int n, uint64_t slot)
     memcpy(mono, m->aec_out, sizeof(int16_t) * (size_t)n);
     m->aec_outn -= n;
     memmove(m->aec_out, m->aec_out + n, sizeof(int16_t) * (size_t)m->aec_outn);
+}
+
+/* Siri without the canceller: n samples captured from slot on, silent while Siri's speech is heard. A change takes one
+ * block, so it makes no click. */
+static void siri_mute(struct mic_state *m, int16_t *mono, int n, uint64_t slot)
+{
+    int i, mute = said_heard(slot, n);
+    if (mute && m->muted)
+        memset(mono, 0, sizeof(int16_t) * (size_t)n);
+    else if (mute != m->muted)
+        for (i = 0; i < n; i++)
+            mono[i] = (int16_t)(mono[i] * (mute ? n - i : i) / n);
+    m->muted = mute;
 }
 
 static void aec_log(struct mic_state *m)
@@ -2006,14 +1939,9 @@ static void mic_feed(struct mic_state *m, int16_t *mono, int frames, int live, u
             LOGI(TAG, "microphone uplink: FACBMIC voice %d, 16000 -> %d Hz, %d ch, LPCM, %d samples (%.2f ms, %d bytes) "
                       "per packet",
                  g_cap_voice, rate, m->channels, m->spp, m->spp * 1000.0 / rate, m->spp * m->channels * 2);
-        /* Calls only: Siri is half-duplex (does not listen while speaking), and the canceller costs ~22 % of the
-           SH4 CPU at filter length 16, which would starve concurrent wireless video and voice during Siri. */
-        if (m->rs && m->spp >= 1 && telephony)
-            aec_start(m);
-        else if (m->rs && m->spp >= 1) {
-            aec_stop(m);
-            LOGI(TAG, "echo canceller not used: not a call");
-        }
+        /* Siri too (siri_mute): the phone keeps the microphone open while Siri speaks. */
+        if (m->rs && m->spp >= 1)
+            aec_start(m, !telephony);
     }
     if (!m->rs || m->spp < 1 || !sink)
         return;
@@ -2021,6 +1949,8 @@ static void mic_feed(struct mic_state *m, int16_t *mono, int frames, int live, u
         mic_level(m, mono, frames);
         if (m->aec)
             aec_run(m, mono, frames, slot);
+        else if (m->mute)
+            siri_mute(m, mono, frames, slot);
     } else
         memset(mono, 0, sizeof(int16_t) * (size_t)frames);
     n = vq_resampler_max_out(m->rs, frames);
@@ -2056,7 +1986,8 @@ static void *cap_main(void *arg)
     struct vq_dev dev;
     struct mic_state m;
     int open = 0, silent_blocks = 0, back_blocks = 0, peaks[VQ_CAPTURE_VOICES] = {0, 0, 0, 0};
-    uint64_t retry_at = 0, next_tick = 0, last_data = 0;
+    int rested = 0, rest_failed = 0, read_wait = 100;
+    uint64_t retry_at = 0, next_tick = 0, last_data = 0, prepare_at = now_us() + AEC_PREPARE_MS * 1000u;
     int16_t *raw = malloc(16384), *mono = malloc(16384 / VQ_CAPTURE_VOICES);
     (void)arg;
     memset(&dev, 0, sizeof(dev));
@@ -2071,9 +2002,16 @@ static void *cap_main(void *arg)
     while (g_v.run) {
         int want = g_v.capture_want || g_v.mic_open, frames = 0, live = 0, v;
         uint64_t now = now_us(), slot = 0;
+        if (prepare_at && now >= prepare_at && !g_v.mic_open && !m.active) {
+            prepare_at = 0;
+            if (g_aec_ops->prepare)
+                g_aec_ops->prepare();
+            now = now_us();
+        }
         if (want && !open && now >= retry_at) {
             if (g_dev_ops->open(&dev, 1, VQ_CAP_DEV) == 0) {
                 open = 1;
+                rested = 0;
                 last_data = now;
                 tl_reset(&m.cap_tl);
                 LOGI(TAG, "FACBMIC open and kept open while CarPlay is shown");
@@ -2085,9 +2023,41 @@ static void *cap_main(void *arg)
             open = 0;
             LOGI(TAG, "FACBMIC closed (picture gone, microphone closed)");
         }
+        /* Held for CarPlay while the phone has no microphone open: nothing uses what FACBMIC captures, so it is
+         * rested (open and prepared, not capturing) instead of read and dropped every fragment. Reading it cost
+         * several per cent of the SH4: a select, a read and a status call to io-audio each time, and libasound's
+         * rate conversion of all four voices. A device that cannot be rested is read as before. */
+        if (open && !g_v.mic_open && !rest_failed) {
+            if (!rested) {
+                if (g_dev_ops->rest(&dev, 0) == 0) {
+                    rested = 1;
+                    LOGI(TAG, "FACBMIC rested while the phone's microphone is closed (still open)");
+                } else {
+                    rest_failed = 1;
+                    LOGW(TAG, "FACBMIC could not be rested: it is read all the time instead");
+                }
+            }
+            if (rested) {
+                if (m.active) {
+                    mic_stats(&m, peaks, open);
+                    memset(peaks, 0, sizeof(peaks));
+                    mic_feed(&m, mono, 0, 0, 0);   /* logs the end of the uplink */
+                }
+                sleep_ms(20);
+                continue;
+            }
+        }
+        if (open && rested) {   /* the phone opened the microphone: the first read starts the capture again */
+            rested = 0;
+            last_data = now;
+            tl_reset(&m.cap_tl);
+            read_wait = 0;
+            LOGI(TAG, "FACBMIC capturing again for the phone's microphone");
+        }
         if (open) {
             int bytes = dev.frag_bytes > 16384 ? 16384 : dev.frag_bytes;
-            int n = g_dev_ops->read(&dev, raw, bytes, 100);
+            int n = g_dev_ops->read(&dev, raw, bytes, read_wait);
+            read_wait = 100;
             if (n < 0) {
                 g_dev_ops->close(&dev);
                 open = 0;
@@ -2210,6 +2180,7 @@ int voice_start(void)
     g_v.mic_open = 0;
     g_v.capture_want = 0;
     g_cap_voice = VQ_CAPTURE_VOICE;
+    said_reset();
 #ifdef __QNX__
     g_diag_done = 0;
 #endif

@@ -166,6 +166,39 @@ static int is_periodic_message(uint16_t id)
            id == IAP2_MSG_POWER_UPDATE;
 }
 
+/* Messages whose body may be logged: requests, answers and flags. The rest get
+ * their length only. A new message is not logged until it is listed here. */
+static int is_loggable_body(uint16_t id)
+{
+    switch (id) {
+    case IAP2_MSG_START_IDENTIFICATION:
+    case IAP2_MSG_IDENTIFICATION_ACCEPTED:
+    case IAP2_MSG_IDENTIFICATION_REJECTED:
+    case IAP2_MSG_START_CALL_STATE_UPDATES:
+    case IAP2_MSG_STOP_CALL_STATE_UPDATES:
+    case IAP2_MSG_START_COMMUNICATIONS_UPDATES:
+    case IAP2_MSG_STOP_COMMUNICATIONS_UPDATES:
+    case IAP2_MSG_CARPLAY_AVAILABILITY:
+    case IAP2_MSG_WIRELESS_CARPLAY_UPDATE:
+    case IAP2_MSG_START_NOW_PLAYING_UPDATES:
+    case IAP2_MSG_STOP_NOW_PLAYING_UPDATES:
+    case IAP2_MSG_START_ROUTE_GUIDANCE_UPDATES:
+    case IAP2_MSG_STOP_ROUTE_GUIDANCE_UPDATES:
+    case IAP2_MSG_REQUEST_ACCESSORY_WIFI_CONFIGURATION:
+    case IAP2_MSG_REQUEST_AUTHENTICATION_CERTIFICATE:
+    case IAP2_MSG_AUTHENTICATION_FAILED:
+    case IAP2_MSG_AUTHENTICATION_SUCCEEDED:
+    case IAP2_MSG_START_POWER_UPDATES:
+    case IAP2_MSG_STOP_POWER_UPDATES:
+    case IAP2_MSG_POWER_SOURCE_UPDATE:
+    case IAP2_MSG_START_LOCATION_INFORMATION:
+    case IAP2_MSG_STOP_LOCATION_INFORMATION:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 /* Deframer callback: one complete control session message arrived. */
 static void on_frame(void *user, uint16_t id, const uint8_t *body, size_t len)
 {
@@ -174,7 +207,8 @@ static void on_frame(void *user, uint16_t id, const uint8_t *body, size_t len)
         LOGT(ch->tag, "rx msg=0x%04x %s body=%zu", id, iap2_message_name(id), len);
     } else {
         LOGD(ch->tag, "rx msg=0x%04x %s body=%zu", id, iap2_message_name(id), len);
-        cp_log_hex(CP_LOG_DEBUG, ch->tag, "rx body", body, len, HEX_DUMP_BYTES);
+        if (is_loggable_body(id))
+            cp_log_hex(CP_LOG_DEBUG, ch->tag, "rx body", body, len, HEX_DUMP_BYTES);
     }
     struct frame_node *node = calloc(1, sizeof(*node));
     uint8_t *copy = malloc(len ? len : 1);
@@ -468,7 +502,8 @@ int iap2_channel_send(struct iap2_channel *ch, uint16_t message_id, const uint8_
         } else {
             LOGD(ch->tag, "tx msg=0x%04x %s body=%zu", message_id, iap2_message_name(message_id),
                  len);
-            cp_log_hex(CP_LOG_DEBUG, ch->tag, "tx body", body, len, HEX_DUMP_BYTES);
+            if (is_loggable_body(message_id))
+                cp_log_hex(CP_LOG_DEBUG, ch->tag, "tx body", body, len, HEX_DUMP_BYTES);
         }
     }
     free(frame);

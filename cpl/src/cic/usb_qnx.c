@@ -73,6 +73,8 @@
 #define DEAD_CTL_MS 1500
 /* For the phone to come back after io-usb was restarted: the mode switch and a second enumeration. */
 #define AFTER_RESTART_MS 25000
+/* For io-usb to report the phone back after its port was switched off and on. */
+#define PORT_BACK_MS 7000
 
 static int64_t now_ms(void)
 {
@@ -116,6 +118,7 @@ static struct qdev *g_open;          /* the device cp_usb_qnx_open attached, if 
  * unplugged. Set by link_dead() and finish_open(), cleared when io-usb reports the phone removed or is restarted. */
 static volatile int g_dead;
 static usbd_device_instance_t g_dead_inst;  /* under g_mx: the phone it happened with */
+static int g_down;                          /* io-usb was ended and not started again (the opening thread's own) */
 static int g_open_hung;                     /* finish_open failed on it (the opening thread's own) */
 static volatile uint32_t g_last_in;         /* ms of the last completed bulk IN, any pipe */
 static void (*g_restart_hook)(int up);
@@ -303,7 +306,7 @@ static int find_iface(const usbd_device_instance_t *dev, int config, int iface,
 }
 
 /* The phone stopped answering while io-usb still lists it. The session ends as for an unplugged phone, at once
- * instead of after several 5 s waits; the next open restarts io-usb. */
+ * instead of after several 5 s waits; the next open gets USB going again (recover_usb). */
 static void link_dead(struct qdev *q, const char *what)
 {
     int first;
@@ -317,6 +320,7 @@ static void link_dead(struct qdev *q, const char *what)
         LOGE(TAG, "the USB link is dead (%s): nothing in or out for %d ms and the iPhone not reported removed",
              what, OUT_TIMEOUT_MS);
         cp_ehci_log("at the hang");
+        cp_ehci_log_queues();
     }
 }
 
@@ -345,9 +349,12 @@ static int still_dead(void)
 static int restart_io_usb(void)
 {
     int rc;
-    LOGW(TAG, "USB hangs: restarting io-usb");
+    LOGW(TAG, "%s: restarting io-usb", g_down ? "io-usb was ended" : "USB hangs");
     cp_ehci_log("before the restart");
-    if (cp_iousb_stop() != 0)
+    rc = cp_iousb_stop();
+    if (rc != -1)
+        g_down = 1;
+    if (rc != 0)
         return -1;
     if (g_restart_hook)
         g_restart_hook(0);
@@ -362,12 +369,55 @@ static int restart_io_usb(void)
     pthread_mutex_unlock(&g_mx);
     g_dead = 0;
     rc = cp_iousb_start();
-    if (rc == 0)
+    if (rc == 0) {
+        g_down = 0;
         rc = conn_renew();
+    }
     if (rc == 0 && g_restart_hook)
         g_restart_hook(1);
     cp_ehci_log(rc == 0 ? "after the restart" : "after the failed restart");
     return rc;
+}
+
+/* Switches the phone's port off and on: io-usb takes it as an unplug and a replug. 0 = the phone is back, or it is
+ * not plugged in any more; -1 = it did not help. */
+static int cycle_port(int (*cancelled)(void))
+{
+    int64_t t0;
+    LOGW(TAG, "USB hangs: switching the port off and on");
+    if (cp_ehci_port_cycle() != 0)
+        return -1;
+    for (t0 = now_ms(); now_ms() - t0 < PORT_BACK_MS && !(cancelled && cancelled()); sleep_ms(100)) {
+        int back;
+        pthread_mutex_lock(&g_mx);
+        back = !g_dead && g_ninst > 0;   /* the removal clears both */
+        pthread_mutex_unlock(&g_mx);
+        if (back) {
+            LOGI(TAG, "the iPhone is back after its port was switched on");
+            return 0;
+        }
+    }
+    if (!g_dead && cp_ehci_connected() == 0) {
+        LOGI(TAG, "io-usb reported the iPhone removed, and nothing is plugged in");
+        return 0;
+    }
+    LOGW(TAG, "the iPhone did not come back (%s)", g_dead ? "no removal reported" : "removed, not inserted again");
+    return -1;
+}
+
+/* Gets a hung USB going: the port, and if that does not help, io-usb. *step, 0 for a new open, is what was tried:
+ * 1 the port, 2 io-usb as well. Nothing may be attached. 0 or -1. */
+static int recover_usb(int *step, int (*cancelled)(void))
+{
+    if (*step < 1 && !g_down) {
+        *step = 1;
+        if (cycle_port(cancelled) == 0)
+            return 0;
+        if (cancelled && cancelled())
+            return -1;
+    }
+    *step = 2;
+    return restart_io_usb();
 }
 
 static void log_ifaces(const usbd_device_instance_t *dev)
@@ -1635,7 +1685,7 @@ static struct cp_usb *finish_open(struct qdev *q, const struct cfg_info *f,
         }
         get_string(q, f->mac_index, mac, sizeof(mac));
         if (strlen(mac) < 12 || parse_mac(mac, n->base.phone_mac) != 0)
-            LOGW(TAG, "NCM: no usable iMACAddress (index %d, \"%s\")", f->mac_index, mac);
+            LOGW(TAG, "NCM: no usable iMACAddress (index %d, %u characters)", f->mac_index, cp_log_len(mac));
         n->base.max_segment = f->max_segment ? f->max_segment : 1514;
         n->base.control = n_control;
         n->base.start = n_start;
@@ -1646,19 +1696,18 @@ static struct cp_usb *finish_open(struct qdev *q, const struct cfg_info *f,
         q->refs++;
         pthread_mutex_unlock(&g_mx);
         LOGI(TAG, "NCM: communication interface %d, data interface %d alt %d, endpoints %02x/%02x "
-                  "(packets %u/%u), phone MAC %02x:%02x:%02x:%02x:%02x:%02x, max segment %u",
+                  "(packets %u/%u), max segment %u",
              f->ncm_comm, f->ncm_data, f->ncm_alt, f->ncm_out.addr, f->ncm_in.addr,
-             (unsigned)f->ncm_out.mps, (unsigned)f->ncm_in.mps, n->base.phone_mac[0],
-             n->base.phone_mac[1], n->base.phone_mac[2], n->base.phone_mac[3], n->base.phone_mac[4],
-             n->base.phone_mac[5], (unsigned)n->base.max_segment);
+             (unsigned)f->ncm_out.mps, (unsigned)f->ncm_in.mps,
+             (unsigned)n->base.max_segment);
         *ncm = &n->base;
     }
     pthread_mutex_lock(&g_mx);
     q->reconfig_until = now_ms() + RECONFIG_GRACE_MS;
     pthread_mutex_unlock(&g_mx);
-    LOGI(TAG, "iPhone %04x:%04x %s in CarPlay mode (configuration %d, usbmux interface %d, "
+    LOGI(TAG, "iPhone %04x:%04x in CarPlay mode (configuration %d, usbmux interface %d, "
               "endpoints %02x/%02x, packets %u/%u)", (unsigned)dd->idVendor, (unsigned)dd->idProduct,
-         u->base.serial, f->value, f->mux_if, f->mux_out.addr, f->mux_in.addr,
+         f->value, f->mux_if, f->mux_out.addr, f->mux_in.addr,
          (unsigned)f->mux_out.mps, (unsigned)f->mux_in.mps);
     return &u->base;
 
@@ -1689,7 +1738,7 @@ struct cp_usb *cp_usb_qnx_open(int64_t deadline_ms, int (*cancelled)(void), stru
 {
     usbd_device_instance_t in, skip, scanned;
     int requested = 0, skipping = 0, announced = 0, told_no_ncm = 0, last_err = 0, have_scanned = 0;
-    int restarted = 0;
+    int step = 0;                        /* recover_usb's */
     int64_t skip_since = 0, scanned_at = 0;
     if (ncm)
         *ncm = NULL;
@@ -1698,13 +1747,20 @@ struct cp_usb *cp_usb_qnx_open(int64_t deadline_ms, int (*cancelled)(void), stru
     while (conn_get() != 0) {
         if (now_ms() >= deadline_ms || (cancelled && cancelled()))
             return NULL;
+        if (g_down && step < 2) {        /* we ended it, and nobody else starts it */
+            if (recover_usb(&step, cancelled) != 0)
+                return NULL;
+            if (deadline_ms < now_ms() + AFTER_RESTART_MS)
+                deadline_ms = now_ms() + AFTER_RESTART_MS;
+            continue;
+        }
         sleep_ms(1000);
     }
     memset(&skip, 0, sizeof(skip));
     memset(&scanned, 0, sizeof(scanned));
-    if (g_dead && still_dead()) {        /* the last session ended that way and the phone did not come back */
-        restarted = 1;
-        if (restart_io_usb() != 0) {
+    /* The last session ended that way and the phone did not come back. */
+    if (step < 2 && (g_down || (g_dead && still_dead()))) {
+        if (recover_usb(&step, cancelled) != 0) {
             conn_put();
             return NULL;
         }
@@ -1773,7 +1829,7 @@ struct cp_usb *cp_usb_qnx_open(int64_t deadline_ms, int (*cancelled)(void), stru
                     struct cp_usb *u;
                     g_open_hung = 0;
                     u = finish_open(q, &best, dd, ncm);
-                    if (u || !g_open_hung || restarted) {
+                    if (u || !g_open_hung || step == 2) {
                         if (u)
                             cp_ehci_log("at the start");    /* what a good one looks like */
                         conn_put();
@@ -1782,8 +1838,7 @@ struct cp_usb *cp_usb_qnx_open(int64_t deadline_ms, int (*cancelled)(void), stru
                     /* Dead. If io-usb drops the phone now, it was unplugged meanwhile: look again. */
                     sleep_ms(500);
                     if (still_dead()) {
-                        restarted = 1;
-                        if (restart_io_usb() != 0)
+                        if (recover_usb(&step, cancelled) != 0)
                             break;
                     }
                     if (deadline_ms < now_ms() + AFTER_RESTART_MS)

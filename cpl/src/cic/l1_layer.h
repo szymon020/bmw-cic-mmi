@@ -58,6 +58,8 @@ struct l1_timing {
     unsigned unblock_ms;     /* a list with cid 28: blocked until HmiMain showed lists without it for this long */
     unsigned stats_ms;       /* the re-assert line */
     unsigned retry_ms;       /* a bind back that failed is tried again this often (l1_tick) */
+    unsigned auto_ms;        /* the plugin's checks (l1_arm) asked again this often while our picture has the screen */
+    unsigned again_ms;       /* given back by the flip thread: the checks say yes this long before our list goes up again */
 };
 extern struct l1_timing g_l1t;
 
@@ -81,6 +83,8 @@ struct l1_api {
     gf_vcap_bind_to_layer_fn vcap_bind;
     gf_vcap_update_fn vcap_update;
     lmgr_show_fn show;               /* the layermanager client's lmgrShowDisplayables (dlsym) */
+    lmgr_connect_fn connect;         /* its lmgrComponentConnect; optional: without it l1_arm arms nothing */
+    lmgr_opacity_fn opacity;         /* its lmgrSetOpacity; optional: without it the screen is not given back after l1_take */
 };
 extern struct l1_api g_l1api;
 
@@ -92,7 +96,7 @@ struct l1_surface {
 };
 
 /* States for cicplay_l1_state() (cpl_paths.h has the same numbers for CPPlugin). */
-enum { L1ST_OFF = 0, L1ST_READY = 1, L1ST_TAKEN = 2, L1ST_BLOCKED = 3, L1ST_PAUSED = 4 };
+enum { L1ST_OFF = 0, L1ST_READY = 1, L1ST_TAKEN = 2, L1ST_BLOCKED = 3, L1ST_PAUSED = 4, L1ST_GIVEN = 5 };
 
 /* HMI thread, at a route start with nothing set up. 0: libgf objects, the hook and all L1_NSURF surfaces are
  * there (in s[]); else -1 and *code says why (a stable error code, logged). Nothing of L1
@@ -100,12 +104,12 @@ enum { L1ST_OFF = 0, L1ST_READY = 1, L1ST_TAKEN = 2, L1ST_BLOCKED = 3, L1ST_PAUS
 int l1_setup(struct l1_surface s[L1_NSURF], const char **code);
 /* HMI thread, once the DSP is idle after a stop (hands back first if needed). */
 void l1_surfaces_free(void);
-/* The host block's fmt word for this route (0x10 | order << 8 | swapc << 10 | lim << 12): order and swap from
- * CPL_L1_ORDER_TXT, read at each configuration; lim is always set (BT.601 limited output). Without the file,
- * order 0 (bytes Cb Y0 Cr Y1, Carmine manual §7.3.4, fmt 0x1010) gives true colours on both CarPlay and the
- * reversing camera because gf_layer_set_surfaces is never called and L1EM.CAOFS stays 0 (a non-zero CAOFS of 2
- * shifts lines by +2 bytes, swapping Cb/Cr and shifting luma 1 pixel left). */
-#define L1_ORDER_DEFAULT 0u
+/* The host block's fmt word for this route (0x10 | order << 8 | swapc << 10 | lim << 12): order L1_ORDER, no
+ * swap, lim always set (BT.601 limited output), so fmt 0x1010. Order 0 (bytes Cb Y0 Cr Y1, Carmine manual §7.3.4)
+ * gives true colours on both CarPlay and the reversing camera because gf_layer_set_surfaces is never called and
+ * L1EM.CAOFS stays 0 (a non-zero CAOFS of 2 shifts lines by +2 bytes, swapping Cb/Cr and shifting luma 1 pixel
+ * left). */
+#define L1_ORDER 0u
 uint32_t l1_fmt(void);
 
 /* Plugin (HMI thread): it shows its own list and wants L1 on screen. 0 taken (or 1: blocked or paused,
@@ -113,6 +117,41 @@ uint32_t l1_fmt(void);
 int l1_take(void);
 /* Plugin or route: the screen goes back; also every exit path. Idempotent. */
 void l1_handback(const char *why);
+/* The first picture without the plugin: its next job on the HMI thread, which would show the list {CPL_L1_CID_NONE} and
+ * take L1, can wait seconds for HmiMain's executor while the CIC starts. l1_arm (HMI thread, right after the route's
+ * start): the flip thread then does both itself at the first picture it flips, the list over a layermanager connection
+ * of its own (l1_thread_connect). Nothing is shown before there is a picture.
+ *  - fn(CPL_L1AUTO_MAY), at each flip until then: 1 when the plugin's own checks (camera guard, video layer 26, picture
+ *    hidden) allow it. Never while L1 is blocked (cid 28). The list goes out under this file's mutex, so a cid 28 list of
+ *    HmiMain's either is seen first (blocked) or comes after ours (and replaces it).
+ *  - fn(CPL_L1AUTO_SHOWN), once it is shown.
+ *  - Until the plugin's job takes over, fn(CPL_L1AUTO_MAY) is asked every auto_ms: 0 gives the screen back (capture
+ *    bound, then the list {256, 28} unless HmiMain has shown one of its own since).
+ *  - Until then, a list of HmiMain's on display 0 without cid 28 is answered at once, in the hook on HmiMain's thread:
+ *    fn(CPL_L1AUTO_MAY) 1 shows ours over it again, 0 gives the screen back (no list: HmiMain's is up).
+ *  - Until then too, once the flip thread has given the screen back (fn said 0, or a cid 28 list came), fn(CPL_L1AUTO_MAY)
+ *    is asked on every auto_ms while L1 is not blocked; when it has said 1 for again_ms without a 0 in between, our list
+ *    and L1 come back as at the first picture. A show given back again within 2 s doubles that wait (up to 3 s).
+ *  - From l1_take on (the plugin's own show: HmiMain's menu surface has alpha 0 then) the question goes on every auto_ms,
+ *    so that a camera or parking view never waits for the plugin's next job. 0 binds the capture back, shows {256, 28}
+ *    and gives the menu surface its opacity back (HmiMain's SetAlpha had sent alpha 0 on to layermanager). The state is
+ *    L1ST_GIVEN until the plugin has put HmiMain's own alpha and list back (l1_handback, then l1_auto_end). Until then,
+ *    and at a camera's list, HmiMain's lists get the menu (256) that its alpha 0 keeps out of them. Until then too, ours
+ *    comes back as above once fn(CPL_L1AUTO_MAY) has said 1 for again_ms (the user back while the job still waits).
+ *  - l1_handback or a stop disarm it.
+ * fn runs with the mutex held: it must not call into this file. If the list or the connection fails, the plugin's job
+ * shows the picture as without l1_arm. 0 armed. */
+typedef int (*l1_auto_fn)(int ev);
+int l1_arm(l1_auto_fn fn);
+/* Plugin, at its own show and at every way out (after the hand-back): 0 the flip thread has put no list up since the
+ * arm; 1 it has, and HmiMain's own has to go back (or ours up again); 2 it has and ours is still the one shown. Ends it:
+ * nothing is shown again by the flip thread after it, nor after l1_handback, nor after l1_take until the flip thread has
+ * given the screen back itself. */
+int l1_auto_end(void);
+/* Flip thread: the route ended with our picture still up: the HMI's list back at once. */
+void l1_auto_back(const char *why);
+/* Flip thread, once: its layermanager connection. */
+void l1_thread_connect(void);
 /* Plugin, right after a show list of its own on display 0. */
 void l1_assert(const char *why);
 /* Screen thread, when the phone's SPS gives a new picture width. The DSP writes a picture narrower than L1_W at

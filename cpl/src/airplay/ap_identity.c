@@ -138,9 +138,7 @@ int ap_identity_load(struct airplay_server *server)
     }
     snprintf(server->bt_address, sizeof(server->bt_address), "%s",
              server->cfg.bluetooth_address ? server->cfg.bluetooth_address : server->device_id);
-    LOGI(TAG, "identity %s pairingId=%s deviceId=%s pairedPhones=%d",
-         loaded ? "loaded" : "generated", server->pairing_id, server->device_id,
-         server->npairings);
+    LOGI(TAG, "identity %s pairedPhones=%d", loaded ? "loaded" : "generated", server->npairings);
     return 0;
 }
 

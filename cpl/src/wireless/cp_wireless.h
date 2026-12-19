@@ -37,6 +37,9 @@ struct cp_wireless_cfg {
     /* Whether the phone is connected to AirPlay: until it is, it is asked to connect (net/cp_ctrl.h). NULL: never. */
     int (*airplay_came)(void *user);
     void (*on_progress)(void *user, const char *text); /* for the screen, from the join to AirPlay */
+    /* Non-zero once the start is no longer wanted: cp_wireless_start looks at it between its steps (the longest takes
+     * some 2.5 s), undoes what it did and returns NULL. May be NULL. */
+    int (*cancelled)(void);
     void *user;
     /* More Bonjour services on the AP beside CarPlay's (net/cp_mdns.h), e.g. a screen mirroring receiver. */
     const struct cp_mdns_extra *mdns_extra;
@@ -48,7 +51,8 @@ struct cp_wireless_cfg {
 struct cp_wireless *cp_wireless_start(struct rtl_usb *wlan_usb, struct bt_hci_usb *bt_usb,
                                       const struct cp_wireless_cfg *cfg);
 void cp_wireless_stop(struct cp_wireless *w);
-/* After cp_wireless_start returned NULL: the step it failed at, e.g. "Wi-Fi firmware load", for the screen. */
+/* After cp_wireless_start returned NULL: the step it failed at, e.g. "Wi-Fi firmware load", for the screen
+ * ("cancelled" if cfg.cancelled said so). */
 const char *cp_wireless_failed_step(void);
 
 const char *cp_wireless_ssid(const struct cp_wireless *w);

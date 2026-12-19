@@ -10,6 +10,7 @@
 #include <time.h>
 
 #include "cp_log.h"
+#include "net/cp_cycles.h"
 #include "rtl8821c_tables.h"
 
 #define TAG "rtl8821c"
@@ -133,6 +134,20 @@ static void msleep_wait(unsigned ms)
     usleep_wait(ms * 1000u);
 }
 
+/* The chip's settling times of some microseconds. nanosleep() wakes at a clock tick, on the CIC 1 to 2 ms later
+ * however little was asked, and the RF table alone has some 580 writes with 13 us after each: so these are spun on the
+ * cycle counter. Without a usable counter, or if it does not move, it sleeps. */
+static void settle_us(unsigned us)
+{
+    if (cp_cycles_valid()) {
+        uint64_t t0 = cp_cycles_ns();
+        for (unsigned i = 0; i < 100000u; i++)
+            if (cp_cycles_diff(cp_cycles_ns(), t0) >= (uint64_t)(us + 1u) * 1000u)
+                return;
+    }
+    usleep_wait(us);
+}
+
 static uint16_t le16(const uint8_t *p)
 {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -156,8 +171,9 @@ static void put_le32(uint8_t *p, uint32_t v)
  * perform a 1-byte vendor write to 0x04E0. */
 static void reg_sec_quirk(struct rtl8821c_dev *d, uint16_t addr, uint32_t val)
 {
-    if (addr <= 0x00ffu || (addr >= 0x1000u && addr <= 0x10ffu))
-        (void)d->usb->reg_write(d->usb, 0x04e0u, 1, val & 0xffu);
+    if (addr > 0x00ffu && (addr < 0x1000u || addr > 0x10ffu))
+        return;
+    (void)d->usb->reg_write(d->usb, 0x04e0u, 1, val & 0xffu);
 }
 
 uint8_t rtl8821c_read8(struct rtl8821c_dev *d, uint16_t addr)
@@ -283,7 +299,7 @@ static void rf_write(struct rtl8821c_dev *d, uint8_t addr, uint32_t mask, uint32
         val = (orig & ~mask) | ((data << s) & mask);
     }
     rtl8821c_write32(d, REG_RF_SIPI_A, (((uint32_t)addr << 20) | (val & 0xfffffu)));
-    usleep_wait(13);
+    settle_us(13);
 }
 
 /* Indirect LTECOEX register access via 0x1700/0x1704/0x1708. */
@@ -303,25 +319,31 @@ static void ltecoex_write(struct rtl8821c_dev *d, uint16_t addr, uint32_t val)
 
 /* ---- Pure EFUSE logical map unpacker ---- */
 
-int rtl8821c_unpack_efuse(const uint8_t phys[512], struct rtl8821c_efuse *out)
+#define EFUSE_SZ 512u
+#define EFUSE_END 416u /* physical size 512, protected size 96 (efuse.c) */
+
+/* The logical map (0xff: not programmed) from the first `have` physical bytes, as rtw_dump_logical_efuse_map makes it.
+ * Returns 0 when the map ends within them; else nothing in log is final, and the value is how many physical bytes it
+ * takes to go on. where (may be NULL): the physical place of each logical byte, 0xffff for none. */
+static size_t efuse_walk(const uint8_t *phys, size_t have, uint8_t log[EFUSE_SZ], uint16_t *where)
 {
-    uint8_t log[512];
     size_t idx = 0;
 
-    if (!phys || !out)
-        return -1;
-    memset(log, 0xff, sizeof(log));
-    memset(out, 0, sizeof(*out));
-
-    /* Physical size 512, protect size 96 -> stop at 416 (efuse.c:40-85). */
-    while (idx < 416u) {
+    memset(log, 0xff, EFUSE_SZ);
+    if (where)
+        memset(where, 0xff, EFUSE_SZ * sizeof(*where));
+    while (idx < EFUSE_END) {
+        if (idx >= have)
+            return idx + 1u;
         uint8_t hdr1 = phys[idx++];
         if (hdr1 == 0xffu)
             break;
         uint8_t blk, w_en;
         if ((hdr1 & 0x1fu) == 0x0fu) {
-            if (idx >= 416u)
+            if (idx >= EFUSE_END)
                 break;
+            if (idx >= have)
+                return idx + 1u;
             uint8_t hdr2 = phys[idx++];
             if (hdr2 == 0xffu)
                 break;
@@ -334,17 +356,29 @@ int rtl8821c_unpack_efuse(const uint8_t phys[512], struct rtl8821c_efuse *out)
         size_t base = (size_t)blk * 8u;
         for (int w = 0; w < 4; w++) {
             if ((w_en & (1u << w)) == 0) {
-                if (idx + 2u > 416u)
+                size_t l = base + (size_t)w * 2u;
+                if (idx + 2u > EFUSE_END)
                     break;
-                if (base + (size_t)w * 2u + 1u < 512u) {
-                    log[base + (size_t)w * 2u] = phys[idx];
-                    log[base + (size_t)w * 2u + 1u] = phys[idx + 1u];
+                if (idx + 2u > have)
+                    return idx + 2u;
+                if (l + 1u < EFUSE_SZ) {
+                    log[l] = phys[idx];
+                    log[l + 1u] = phys[idx + 1u];
+                    if (where) {
+                        where[l] = (uint16_t)idx;
+                        where[l + 1u] = (uint16_t)(idx + 1u);
+                    }
                 }
                 idx += 2u;
             }
         }
     }
+    return 0;
+}
 
+static void efuse_fields(const uint8_t log[EFUSE_SZ], struct rtl8821c_efuse *out)
+{
+    memset(out, 0, sizeof(*out));
     memcpy(out->mac, log + 0x107, 6);
     /* Path A at 0x10: struct rtw_2g_txpwr_idx (18 bytes), then the 5 GHz BW40 bases, one per channel group. */
     memcpy(out->txpwr_5g_bw40_base, log + 0x22, 14);
@@ -359,6 +393,15 @@ int rtl8821c_unpack_efuse(const uint8_t phys[512], struct rtl8821c_efuse *out)
                     out->rfe_option == 10 || out->rfe_option == 12 || out->rfe_option == 15)
                        ? 1
                        : 0;
+}
+
+int rtl8821c_unpack_efuse(const uint8_t phys[512], struct rtl8821c_efuse *out)
+{
+    uint8_t log[EFUSE_SZ];
+    if (!phys || !out)
+        return -1;
+    (void)efuse_walk(phys, EFUSE_SZ, log, NULL);
+    efuse_fields(log, out);
     return 0;
 }
 
@@ -439,6 +482,22 @@ int rtl8821c_parse_rx_desc(const uint8_t *buf, size_t len, struct rtl8821c_rx_in
     if (next_off)
         *next_off = (total + 7u) & ~(size_t)7u;
     return 0;
+}
+
+size_t rtl8821c_rx_cut(const uint8_t *buf, size_t len, size_t off, int full)
+{
+    if (!buf || !full || off >= len)
+        return 0;
+    size_t rest = len - off;
+    if (rest < RTL8821C_RX_DESC_SZ) /* the descriptor itself was cut */
+        return rest;
+    uint32_t w0 = le32(buf + off);
+    size_t pkt_len = w0 & 0x3fffu;
+    size_t total = RTL8821C_RX_DESC_SZ + ((w0 >> 16) & 0x0fu) * 8u + ((w0 >> 24) & 0x03u) + pkt_len;
+    /* A packet that would have fitted was refused for another reason; one longer than any packet is not one. */
+    if (pkt_len == 0 || total <= rest || total > RTL8821C_RX_KEEP_MAX)
+        return 0;
+    return rest;
 }
 
 /* C2H packet: id, sequence, payload (fw.h struct rtw_c2h_cmd). Two report forms (rtw88 tx.c rtw_tx_report_handle):
@@ -627,27 +686,138 @@ static int power_on_seq(struct rtl8821c_dev *d)
     return 0;
 }
 
-static int read_efuse_hw(struct rtl8821c_dev *d)
+/* ---- EFUSE ----
+ * Each byte costs at least four register transfers, and the whole chip 2,000 of them: 1.3 s on the CIC, over 2 s while
+ * it starts up. So the map is read only as far as it goes, and a copy of it is kept in a file. The copy is used when
+ * this chip has the same bytes where it counts: the map's first ones, its end (data is only ever appended to an EFUSE),
+ * the MAC address, which no two dongles share, the crystal's trim and the RFE type. Else, or if the file is damaged,
+ * the map is read from the chip. */
+
+#define EFUSE_FILE_MAGIC "RTLEFUS1"
+
+static uint32_t crc32_of(const uint8_t *p, size_t n)
 {
-    uint8_t phys[512];
+    uint32_t c = 0xffffffffu;
+    while (n--) {
+        c ^= *p++;
+        for (int i = 0; i < 8; i++)
+            c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
+    }
+    return ~c;
+}
+
+/* File: magic, length (LE16), the physical bytes up to the map's end, CRC-32 of all before it. Returns the length. */
+static size_t efuse_file_load(const char *path, uint8_t phys[EFUSE_SZ])
+{
+    uint8_t b[10u + EFUSE_END + 4u + 1u];
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    size_t got = fread(b, 1, sizeof(b), f), n;
+    fclose(f);
+    if (got < 15u || memcmp(b, EFUSE_FILE_MAGIC, 8) != 0)
+        return 0;
+    n = le16(b + 8);
+    if (n == 0 || n > EFUSE_END || got != 10u + n + 4u || crc32_of(b, 10u + n) != le32(b + 10u + n))
+        return 0;
+    memcpy(phys, b + 10, n);
+    return n;
+}
+
+static void efuse_file_save(const char *path, const uint8_t *phys, size_t n)
+{
+    uint8_t b[10u + EFUSE_END + 4u];
+    FILE *f = fopen(path, "wb");
+    int ok;
+    if (!f) {
+        LOGW(TAG, "cannot write %s: the EFUSE is read again at the next start", path);
+        return;
+    }
+    memcpy(b, EFUSE_FILE_MAGIC, 8);
+    b[8] = (uint8_t)n;
+    b[9] = (uint8_t)(n >> 8);
+    memcpy(b + 10, phys, n);
+    put_le32(b + 10u + n, crc32_of(b, 10u + n));
+    ok = fwrite(b, 1, 10u + n + 4u, f) == 10u + n + 4u;
+    if (fclose(f) != 0 || !ok) {
+        LOGW(TAG, "cannot write %s: the EFUSE is read again at the next start", path);
+        remove(path);
+    }
+}
+
+/* One physical byte. *ctl: EFUSE_CTRL as last read. */
+static int efuse_byte(struct rtl8821c_dev *d, uint32_t *ctl, size_t addr, uint8_t *out)
+{
+    unsigned errs = d->io_errors;
+    int tries = 2000;
+    uint32_t v;
+    rtl8821c_write32(d, REG_EFUSE_CTRL, (*ctl & ~0x8003ffffu) | ((uint32_t)addr << 8));
+    do {
+        v = rtl8821c_read32(d, REG_EFUSE_CTRL);
+    } while (!(v & (1u << 31)) && d->io_errors == errs && --tries > 0);
+    if (!(v & (1u << 31)) || d->io_errors != errs) {
+        LOGE(TAG, "EFUSE read failed at 0x%03x (%u transfer errors)", (unsigned)addr, d->io_errors);
+        return -1;
+    }
+    *ctl = v;
+    *out = (uint8_t)(v & 0xffu);
+    return 0;
+}
+
+/* Whether the kept copy (n bytes) is this chip's: 1, 0, or -1 if the EFUSE does not read. */
+static int efuse_same(struct rtl8821c_dev *d, uint32_t *ctl, const uint8_t *phys, size_t n)
+{
+    static const uint16_t logical[] = {0x107, 0x108, 0x109, 0x10a, 0x10b, 0x10c, 0xb9, 0xca};
+    uint8_t log[EFUSE_SZ], v;
+    uint16_t where[EFUSE_SZ];
+    size_t i;
+    if (efuse_walk(phys, n, log, where) != 0)
+        return 0;
+    for (i = 0; i < 6u; i++)
+        if (where[logical[i]] == 0xffffu)
+            return 0; /* no MAC address to know it by */
+    for (i = 0; i < 4u + sizeof(logical) / sizeof(logical[0]) + 1u; i++) {
+        size_t at = i < 4u ? i : i < 4u + sizeof(logical) / sizeof(logical[0]) ? where[logical[i - 4u]] : n - 1u;
+        if (at == 0xffffu || at >= n)
+            continue;
+        if (efuse_byte(d, ctl, at, &v) != 0)
+            return -1;
+        if (v != phys[at])
+            return 0;
+    }
+    return 1;
+}
+
+static int read_efuse_hw(struct rtl8821c_dev *d, const char *file)
+{
+    uint8_t phys[EFUSE_SZ], log[EFUSE_SZ];
+    size_t have = 0, need, kept;
+    int same;
     rtl8821c_write32_mask(d, REG_LDO_EFUSE_CTRL, 0x300u, 0u); /* Wi-Fi bank */
     write8_rmw(d, 0x0037u, 0x80u, 0x00u);                     /* disable 2.5V LDO */
 
-    uint32_t v = rtl8821c_read32(d, REG_EFUSE_CTRL);
-    for (uint32_t addr = 0; addr < 512u; addr++) {
-        unsigned errs = d->io_errors;
-        int tries = 2000;
-        rtl8821c_write32(d, REG_EFUSE_CTRL, (v & ~0x8003ffffu) | (addr << 8));
-        do {
-            v = rtl8821c_read32(d, REG_EFUSE_CTRL);
-        } while (!(v & (1u << 31)) && d->io_errors == errs && --tries > 0);
-        if (!(v & (1u << 31)) || d->io_errors != errs) {
-            LOGE(TAG, "EFUSE read failed at 0x%03x (%u transfer errors)", (unsigned)addr, d->io_errors);
+    uint32_t ctl = rtl8821c_read32(d, REG_EFUSE_CTRL);
+    memset(phys, 0xff, sizeof(phys));
+    if (file && (kept = efuse_file_load(file, phys)) != 0) {
+        same = efuse_same(d, &ctl, phys, kept);
+        if (same < 0)
             return -1;
+        if (same) {
+            have = kept;
+            d->efuse_from_file = 1;
+        } else {
+            LOGI(TAG, "the kept EFUSE copy is not this dongle's: reading its own");
+            memset(phys, 0xff, sizeof(phys));
         }
-        phys[addr] = (uint8_t)(v & 0xffu);
     }
-    return rtl8821c_unpack_efuse(phys, &d->efuse);
+    while ((need = efuse_walk(phys, have, log, NULL)) != 0)
+        for (; have < need; have++)
+            if (efuse_byte(d, &ctl, have, &phys[have]) != 0)
+                return -1;
+    efuse_fields(log, &d->efuse);
+    if (file && !d->efuse_from_file && have)
+        efuse_file_save(file, phys, have);
+    return 0;
 }
 
 /* ---- 3081 MCU Firmware Download (mac.c:459-833) ---- */
@@ -931,18 +1101,18 @@ static void run_phy_table(struct rtl8821c_dev *d, const uint32_t *tbl, size_t co
                 else if (a == 0xfcu)
                     msleep_wait(1);
                 else if (a == 0xfbu)
-                    usleep_wait(50);
+                    settle_us(50);
                 else if (a == 0xfau)
-                    usleep_wait(5);
+                    settle_us(5);
                 else if (a == 0xf9u)
-                    usleep_wait(1);
+                    settle_us(1);
                 else
                     rtl8821c_write32(d, (uint16_t)a, v);
             } else {
                 if (a == 0xffeu)
                     msleep_wait(50);
                 else if (a == 0xfeu)
-                    usleep_wait(100);
+                    settle_us(100);
                 else
                     rf_write(d, (uint8_t)a, 0xfffffu, v);
             }
@@ -1121,12 +1291,20 @@ static int mac_phy_init(struct rtl8821c_dev *d)
     rtl8821c_write8(d, REG_RXDMA_MODE, 0x1eu);
     rtl8821c_write16(d, REG_TXDMA_OFFSET_CHK,
                      (uint16_t)(rtl8821c_read16(d, REG_TXDMA_OFFSET_CHK) | (1u << 9)));
-    /* RX aggregation (disabled by default: size=0, timeout=1 -> <= 4 KB/URB) */
+    /* RX aggregation in USB mode (bit 31 of RXDMA_AGG_PG_TH clear, as halmac's cfg_usb_rx_agg_88xx and rtw88's
+     * rtw_usb_dynamic_rx_agg_v1 have it): the chip puts the packets waiting in its RX FIFO into one bulk IN transfer
+     * until they reach the size threshold or the timeout runs out. With BIT_EN_PRE_CALC (halmac sets it always) the
+     * size does not scale as the drivers' comments suggest; measured on an RTL8821CU with CarPlay traffic: size 1
+     * gives transfers of at most ~1 KB (a longer packet alone), size 2 at most ~2 KB, so two full-size data frames
+     * never share a transfer; size 3 went to 8.5 KB, size 4 to 12.9 KB. Size 3: full-size frames share transfers,
+     * with room under the 16 KB of one bulk IN here (RTL_USB_MAX_BULK_SZ). Its ceiling is not known; a transfer that
+     * fills the 16 KB ends inside a packet and rtl8821c_rx_cut carries that packet into the next one. Timeout 0x10,
+     * half of what rtw88 and halmac use on High Speed. Off: size 0, timeout 1, one packet a transfer. */
     write8_rmw(d, REG_TXDMA_PQ_MAP, 0x04u, 0x04u); /* BIT_RXDMA_AGG_EN */
     write8_rmw(d, REG_RXDMA_AGG_PG_TH + 3u, 0x80u, 0x00u);
     if (d->rx_agg_enable) {
         rtl8821c_write32_mask(d, REG_RXDMA_AGG_PG_TH, 1u << 29, 1u); /* BIT_EN_PRE_CALC */
-        rtl8821c_write16(d, REG_RXDMA_AGG_PG_TH, 0x1002u);           /* small agg <= 12 KB */
+        rtl8821c_write16(d, REG_RXDMA_AGG_PG_TH, 0x1003u);           /* timeout 0x10, size 3 */
     } else {
         rtl8821c_write16(d, REG_RXDMA_AGG_PG_TH, 0x0100u); /* size=0, timeout=1 (1 MPDU/URB) */
     }
@@ -1137,9 +1315,9 @@ static int mac_phy_init(struct rtl8821c_dev *d)
     write8_rmw(d, REG_SYS_FUNC_EN, 0x03u, 0x00u);
     write8_rmw(d, REG_SYS_FUNC_EN, 0x03u, 0x03u);
     rtl8821c_write8(d, REG_RF_CTRL, 0x07u);
-    usleep_wait(10);
+    settle_us(10);
     rtl8821c_write8(d, REG_WLRF1 + 3u, 0x07u);
-    usleep_wait(10);
+    settle_us(10);
     rtl8821c_write32_mask(d, REG_RXPSEL, (1u << 28) | (1u << 29), 0u);
 
     for (size_t i = 0; i + 1u < RTL8821C_TBL_MAC_LEN; i += 2u)
@@ -1190,28 +1368,35 @@ static int mac_phy_init(struct rtl8821c_dev *d)
     return 0;
 }
 
-int rtl8821c_init(struct rtl8821c_dev *d, struct rtl_usb *usb, const uint8_t *fw, size_t fw_len)
+int rtl8821c_boot(struct rtl8821c_dev *d, struct rtl_usb *usb, const uint8_t *fw, size_t fw_len,
+                  const char *efuse_file)
 {
     if (!d || !usb || !fw || !fw_len)
         return -1;
     memset(d, 0, sizeof(*d));
     d->usb = usb;
+    d->rx_agg_enable = 1; /* several packets per bulk IN transfer: fewer transfers for the host to take */
     setup_ep_map(d);
 
     d->failed = "Wi-Fi power-on";
     if (power_on_seq(d) != 0)
         return -1;
     d->failed = "Wi-Fi EFUSE read";
-    if (read_efuse_hw(d) != 0)
+    if (read_efuse_hw(d, efuse_file) != 0)
         return -1;
-    LOGI(TAG, "RTL8821CU cut=%u mac=%02x:%02x:%02x:%02x:%02x:%02x rfe=%u (full=0x%02x) share_ant=%u",
-         (unsigned)d->cut_version, d->efuse.mac[0], d->efuse.mac[1], d->efuse.mac[2],
-         d->efuse.mac[3], d->efuse.mac[4], d->efuse.mac[5], (unsigned)d->efuse.rfe_option,
+    LOGI(TAG, "RTL8821CU cut=%u rfe=%u (full=0x%02x) share_ant=%u",
+         (unsigned)d->cut_version, (unsigned)d->efuse.rfe_option,
          (unsigned)d->efuse.rfe_option_full, (unsigned)d->efuse.share_ant);
 
     d->failed = "Wi-Fi firmware load";
     if (download_firmware(d, fw, fw_len) != 0)
         return -1;
+    d->failed = NULL;
+    return 0;
+}
+
+int rtl8821c_radio_init(struct rtl8821c_dev *d)
+{
     d->failed = "Wi-Fi radio setup";
     if (mac_phy_init(d) != 0)
         return -1;
@@ -1219,7 +1404,12 @@ int rtl8821c_init(struct rtl8821c_dev *d, struct rtl_usb *usb, const uint8_t *fw
     return 0;
 }
 
-int rtl8821c_init_dir(struct rtl8821c_dev *d, struct rtl_usb *usb, const char *fw_dir)
+int rtl8821c_init(struct rtl8821c_dev *d, struct rtl_usb *usb, const uint8_t *fw, size_t fw_len)
+{
+    return rtl8821c_boot(d, usb, fw, fw_len, NULL) == 0 ? rtl8821c_radio_init(d) : -1;
+}
+
+int rtl8821c_boot_dir(struct rtl8821c_dev *d, struct rtl_usb *usb, const char *fw_dir, const char *efuse_file)
 {
     char path[256];
     FILE *f;
@@ -1248,7 +1438,7 @@ int rtl8821c_init_dir(struct rtl8821c_dev *d, struct rtl_usb *usb, const char *f
         return -1;
     }
     fclose(f);
-    rc = rtl8821c_init(d, usb, buf, (size_t)sz);
+    rc = rtl8821c_boot(d, usb, buf, (size_t)sz, efuse_file);
     free(buf);
     return rc;
 }
@@ -1409,9 +1599,7 @@ int rtl8821c_start_ap(struct rtl8821c_dev *d, const uint8_t bssid[6], uint8_t ch
 
     do_fw_iqk(d);
     d->ap_running = 1;
-    LOGI(TAG, "RTL8821CU 5 GHz AP started on ch %u (%u MHz) BSSID %02x:%02x:%02x:%02x:%02x:%02x",
-         (unsigned)channel, (unsigned)bw_mhz, bssid[0], bssid[1], bssid[2], bssid[3], bssid[4],
-         bssid[5]);
+    LOGI(TAG, "RTL8821CU 5 GHz AP started on ch %u (%u MHz)", (unsigned)channel, (unsigned)bw_mhz);
     return 0;
 }
 
@@ -1471,13 +1659,15 @@ void rtl8821c_log_state(struct rtl8821c_dev *d)
     uint32_t cr = rtl8821c_read32(d, REG_CR);
     LOGI(TAG,
          "chip: TSF %u ms, CR %08x, BCN_CTRL %02x, TXQ_CTRL %08x, beacon page %04x, TXPAUSE %04x, TXDMA_STATUS %08x, "
-         "RCR %08x, MCUFW %04x, RF18 %05x, RFE %08x, IGI %02x, %u transfer errors",
+         "RCR %08x, MCUFW %04x, RF18 %05x, RFE %08x, IGI %02x, RX aggregation: PQ_MAP %04x, AGG_PG_TH %08x, "
+         "RXDMA_MODE %02x; %u transfer errors",
          (unsigned)(tsf / 1000u), (unsigned)cr, rtl8821c_read8(d, REG_BCN_CTRL),
          (unsigned)rtl8821c_read32(d, REG_FWHW_TXQ_CTRL), rtl8821c_read16(d, REG_FIFOPAGE_CTRL_2),
          rtl8821c_read16(d, 0x0522u), (unsigned)rtl8821c_read32(d, REG_TXDMA_STATUS),
          (unsigned)rtl8821c_read32(d, REG_RCR), rtl8821c_read16(d, REG_MCUFW_CTRL),
          (unsigned)rf_read(d, 0x18u), (unsigned)rtl8821c_read32(d, REG_RFE_CTRL8),
-         rtl8821c_read8(d, 0x0c50u) & 0x7fu, d->io_errors);
+         rtl8821c_read8(d, 0x0c50u) & 0x7fu, rtl8821c_read16(d, REG_TXDMA_PQ_MAP),
+         (unsigned)rtl8821c_read32(d, REG_RXDMA_AGG_PG_TH), rtl8821c_read8(d, REG_RXDMA_MODE), d->io_errors);
 }
 
 /* The TX queues as the chip sees them: free/reserved pages of each (FIFOPAGE_INFO_1..5, bits 27:16 free and 11:0

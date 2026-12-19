@@ -1,3 +1,4 @@
+/* Modified for the CIC, not upstream libopus: the parts under OPUS_SH4_ASM (NOTICE, 6.). */
 /* Copyright (c) 2007-2008 CSIRO
    Copyright (c) 2007-2009 Xiph.Org Foundation
    Copyright (c) 2008-2009 Gregory Maxwell
@@ -33,6 +34,9 @@
 
 #include <math.h>
 #include "bands.h"
+#if defined(OPUS_SH4_ASM)
+#include "sh4/celt_sh4.h"
+#endif
 #include "modes.h"
 #include "vq.h"
 #include "cwrs.h"
@@ -147,9 +151,14 @@ void normalise_bands(const CELTMode *m, const celt_sig * OPUS_RESTRICT freq, cel
          shift = celt_zlog2(bandE[i+c*m->nbEBands])-13;
          E = VSHR32(bandE[i+c*m->nbEBands], shift);
          g = EXTRACT16(celt_rcp(SHL32(E,3)));
+#if defined(OPUS_SH4_ASM)
+         j=M*eBands[i];
+         celt_sh4_normalise(&freq[j+c*N], &X[j+c*N], M*eBands[i+1]-j, shift-1, g);
+#else
          j=M*eBands[i]; do {
             X[j+c*N] = MULT16_16_Q15(VSHR32(freq[j+c*N],shift-1),g);
          } while (++j<M*eBands[i+1]);
+#endif
       } while (++i<end);
    } while (++c<C);
 }

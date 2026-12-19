@@ -1,9 +1,11 @@
 # The third-party C files the build compiles (tools/build.py), one per line:
 # <library> <path inside third_party/<library>>. faad2, lwip and monocypher are their whole upstream trees
 # (git submodules at the release tags), so only the files listed here are built: FAAD2's AAC-LC decoder without
-# SBR/PS/SSR/DRM (the build adds AAC-ELD to a copy of it: ../patches/faad2-2.11.4-aac-eld.patch), lwIP's core,
+# SBR/PS/SSR/DRM (the build patches a copy of it: ../patches/faad2-2.11.4-aac-eld.patch adds AAC-ELD, then
+# faad2-2.11.4-sh4.patch has the costly parts done by ../src/cic/aac_fb.c and aac_spectrum.c), lwIP's core,
 # IPv4/IPv6, the API and Ethernet (our port is ../src/lwip_port), Monocypher's
-# library and its Ed25519 option. opus is our trimmed copy (one local change, see NOTICE): all of its .c files.
+# library and its Ed25519 option. opus is our trimmed copy (local changes: see NOTICE): all of its .c files, and its
+# SH-4 assembly (celt/sh4, silk/sh4), which tools/build.py names.
 # playfair is UxPlay's lib/playfair (FairPlay v3 for screen mirroring, GPL-3.0) with one local change (pf_align.h,
 # see NOTICE).
 faad2 libfaad/bits.c

@@ -14,6 +14,10 @@ typedef void (*gf_surface_free_fn)(gf_handle surf);
 
 /* HmiMain's import, wrapped by l1_layer.c (layermanager client). */
 typedef int (*lmgr_show_fn)(int *cids, int n, int display);
+/* The client keeps one connection per thread; a thread without one gets 4 from every call (0 connected). */
+typedef int (*lmgr_connect_fn)(void);
+/* A displayable's opacity, 0..255; kept by the server while it is in no list. */
+typedef int (*lmgr_opacity_fn)(int cid, unsigned opacity, int display);
 
 /* Hardware layer L1 (gf 6) and the capture unit (l1_layer.c). Prototypes follow the CIC's libgf.so.1 ABI
  * (gf_layer_set_brightness .. _hue are void setters that store the value and set a dirty bit). */

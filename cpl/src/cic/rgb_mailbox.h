@@ -55,14 +55,6 @@
 #define CPR_YCC_W_SHIFT  19
 #define CPR_YCC_W_MASK   (0xfffu << CPR_YCC_W_SHIFT)
 #define CPR_YCC_W(w)     (((w) & CPR_YCC_W_MASK) >> CPR_YCC_W_SHIFT)
-#define CPR_HF_NO_QDMA   0x1u            /* host block +0x34 flags: convert through cache (no L2 strips + QDMA) */
-#define CPR_HF_NO_YIELD  0x2u            /* never hand vdd's Scratch pool on inside a decode call */
-#define CPR_HF_NO_EARLY  0x4u            /* no early rows: set by libcicplay unless CPL_EARLY_ON exists */
-#define CPR_HF_NO_ROWS   0x8u            /* no row conversion during decode (rgbout_rows) */
-#define CPR_HF_L2_PART   0x100u          /* only the blocks of the DSP's L2 code that differ are copied back */
-#define CPR_HF_YIELD_24  0x200u          /* the pool handed on after 24 ms of holding it instead of 12 */
-#define CPR_HF_SEGT      0x400u          /* the PCI segment test pictures (blob built with -DPCIM_SEG_TIMING) */
-#define CPR_HF_ALL       (CPR_HF_NO_QDMA | CPR_HF_NO_YIELD | CPR_HF_NO_EARLY | CPR_HF_NO_ROWS | CPR_HF_L2_PART | CPR_HF_YIELD_24 | CPR_HF_SEGT)
 
 /* Word indices (byte offset / 4). Host block, read by the DSP as +0x00..+0x3b. */
 enum {
@@ -73,7 +65,7 @@ enum {
      * per frame record (cpr_frame_sent); the DSP reads the block twice until both reads
      * agree, and skips the output while sent - decoded >= 2. */
     CPR_H_SENT,
-    /* +0x34: DSP flags (CPR_HF_*), 0 = defaults. Read from CPL_DSPFLAGS_TXT at each session. */
+    /* +0x34: DSP flags, always 0 (the DSP does not read them). */
     CPR_H_FLAGS,
     /* +0x38: buf_bus[2]. At a configuration it is the buffer on the layer (the front,
      * if any): the DSP reaches it third, which needs an ack beyond the configuration's. */
@@ -119,7 +111,7 @@ enum {
     CPC_D_TVO_READY, CPC_D_REBASES, CPC_D_SESSION, CPC_D_LOCK_WAIT_US
 };
 /* The clock control of the current session: 1 with *phys (the mailbox's physical address) and
- * *session when it is enabled (route on, mailbox, session, no CPL_CLKBLK_OFF), else 0. */
+ * *session when it is enabled (route on, mailbox, session, not disabled at the stream's end), else 0. */
 int cpr_clock_offer(uint32_t *phys, uint32_t *session);
 /* Stream end (video_close): clock control enable 0, so the DSP stops publishing. */
 void cpr_clock_disable(void);

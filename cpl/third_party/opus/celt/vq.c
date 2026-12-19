@@ -1,3 +1,4 @@
+/* Modified for the CIC, not upstream libopus: the parts under OPUS_SH4_ASM (NOTICE, 6.). */
 /* Copyright (c) 2007-2008 CSIRO
    Copyright (c) 2007-2009 Xiph.Org Foundation
    Written by Jean-Marc Valin */
@@ -41,6 +42,9 @@
 
 #if defined(MIPSr1_ASM)
 #include "mips/vq_mipsr1.h"
+#endif
+#if defined(OPUS_SH4_ASM)
+#include "sh4/vq_sh4.h"
 #endif
 
 #ifndef OVERRIDE_vq_exp_rotation1
@@ -162,6 +166,7 @@ static unsigned extract_collapse_mask(int *iy, int N, int B)
    return collapse_mask;
 }
 
+#ifndef OVERRIDE_op_pvq_search_c
 opus_val16 op_pvq_search_c(celt_norm *X, int *iy, int K, int N, int arch)
 {
    VARDECL(celt_norm, y);
@@ -326,6 +331,7 @@ opus_val16 op_pvq_search_c(celt_norm *X, int *iy, int K, int N, int arch)
    RESTORE_STACK;
    return yy;
 }
+#endif /* OVERRIDE_op_pvq_search_c */
 
 unsigned alg_quant(celt_norm *X, int N, int K, int spread, int B, ec_enc *enc,
       opus_val16 gain, int resynth, int arch)

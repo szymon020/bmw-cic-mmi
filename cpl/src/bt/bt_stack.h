@@ -28,6 +28,9 @@ struct bt_stack_cfg {
     /* Called if the active RFCOMM/ACL link drops unexpectedly. */
     void (*on_rfcomm_closed)(void *user, const char *peer_mac);
     void *user;
+    /* Start with page and inquiry scan off: no phone can find or connect to us before bt_stack_open(). For a start
+     * beside the Wi-Fi's: a connected phone looks for the access point at once. */
+    int closed;
 };
 
 /* Starts the BT stack (loads firmware if fw_dir set, initializes HCI, starts
@@ -35,6 +38,8 @@ struct bt_stack_cfg {
  * usb after bt_stack_stop). Returns NULL on failure. */
 struct bt_stack *bt_stack_start(struct bt_hci_usb *usb, const struct bt_stack_cfg *cfg);
 void bt_stack_stop(struct bt_stack *bt);
+/* Lets phones find and connect to us (after a start with cfg.closed). */
+void bt_stack_open(struct bt_stack *bt);
 
 /* Local Bluetooth address ("AA:BB:CC:DD:EE:FF") and raw 6 bytes (MSB first). */
 const char *bt_stack_mac(const struct bt_stack *bt);

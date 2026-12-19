@@ -387,6 +387,7 @@ struct ap_srp *ap_srp_start(const char *username, const char *password, const ui
     mbedtls_mpi_free(&k);
     mbedtls_mpi_free(&x);
     mbedtls_mpi_free(&t);
+    crypto_wipe(b_bytes, sizeof(b_bytes));
     if (rc != 0) {
         ap_srp_free(srp);
         return NULL;
@@ -454,7 +455,7 @@ bool ap_srp_verify(struct ap_srp *srp, const uint8_t *client_public, size_t clie
     /* M1 = H(H(N) xor H(g) | H(I) | salt | A | B | K), with A and B stripped of
      * leading zero bytes (matching Apple's HomeKitADK HAP_srp_proof_m1; padding
      * them breaks verification whenever the iPhone's A starts with 0x00 and is
-     * sent as 383 bytes). u and M2 keep pad(A), as in HomeKitADK. */
+     * sent as 383 bytes). u keeps pad(A). */
     size_t za = lead_zeros(a_pad), zb = lead_zeros(srp->public_b);
     if (mpi_pad(&srp->n, bytes) != 0)
         goto done;
@@ -480,8 +481,13 @@ bool ap_srp_verify(struct ap_srp *srp, const uint8_t *client_public, size_t clie
     if (diff != 0)
         goto done;
 
-    /* M2 = H(pad(A) | M1 | K) */
-    struct ap_part m2[] = {{a_pad, sizeof(a_pad)}, {client_proof, proof_len}, {session_key, 64}};
+    /* M2 = H(A | M1 | K), A again without leading zero bytes. HomeKitADK's
+     * HAP_srp_proof_m2 hashes pad(A), but the iPhone's AirPlay pair-setup does
+     * not: with pad(A) it closes the connection after M4 whenever its A starts
+     * with 0x00 (the same 1 in 256 as M1). */
+    struct ap_part m2[] = {{a_pad + za, sizeof(a_pad) - za},
+                           {client_proof, proof_len},
+                           {session_key, 64}};
     ap_sha512(server_proof, m2, 3);
     ok = true;
 done:

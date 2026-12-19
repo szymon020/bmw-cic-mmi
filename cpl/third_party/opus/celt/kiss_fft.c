@@ -1,3 +1,4 @@
+/* Modified for the CIC, not upstream libopus: the parts under OPUS_SH4_ASM (NOTICE, 6.). */
 /*Copyright (c) 2003-2004, Mark Borgerding
   Lots of modifications by Jean-Marc Valin
   Copyright (c) 2005-2007, Xiph.Org Foundation
@@ -40,6 +41,10 @@
 #include "os_support.h"
 #include "mathops.h"
 #include "stack_alloc.h"
+
+#if defined(OPUS_SH4_ASM)
+#include "sh4/kiss_fft_sh4.h"
+#endif
 
 /* The guts header contains all the multiplication and addition macros that are defined for
    complex numbers.  It also delares the kf_ internal functions.
@@ -101,6 +106,7 @@ static void kf_bfly2(
    }
 }
 
+#ifndef OVERRIDE_kf_bfly4
 static void kf_bfly4(
                      kiss_fft_cpx * Fout,
                      const size_t fstride,
@@ -170,9 +176,12 @@ static void kf_bfly4(
    }
 }
 
+#endif /* OVERRIDE_kf_bfly4 */
+
 
 #ifndef RADIX_TWO_ONLY
 
+#ifndef OVERRIDE_kf_bfly3
 static void kf_bfly3(
                      kiss_fft_cpx * Fout,
                      const size_t fstride,
@@ -229,6 +238,8 @@ static void kf_bfly3(
       } while(--k);
    }
 }
+
+#endif /* OVERRIDE_kf_bfly3 */
 
 
 #ifndef OVERRIDE_kf_bfly5

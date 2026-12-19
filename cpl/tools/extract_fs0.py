@@ -2,7 +2,7 @@
 """Get HmiMain and the DSP image (dvd_dm642.bin) out of a CIC flash dump.
 
 One file, needs only Python 3.6 or later (Windows, macOS, Linux). The dump is a raw copy of the CIC's /dev/fs0
-(made with the fs0 extractor USB stick, or cp /dev/fs0 /fs/usb0/fs0.img). Nothing has to be known about the build:
+(made with the install stick's Extract FS0, or cp /dev/fs0 /fs/usb0/fs0.img). Nothing has to be known about the build:
   HmiMain        is in a QNX boot image ("imagefs"), not compressed; found by its path in the image's directory.
   dvd_dm642.bin  is in the flash filesystem (QNX FFS3) mounted at /mnt/EFS_RO. The first unit of each FFS3 partition
                  holds its mount point and its number of units, so the partition is found by its label, the file by its

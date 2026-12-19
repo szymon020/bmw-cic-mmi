@@ -70,6 +70,10 @@ struct tx_item {
 #define SND_FRAME_MAX 2400u /* rtl8821c_tx_frame's limit */
 #define SND_SLOW_MS 50u     /* a send this long is counted and logged (normally under 1 ms) */
 #define SND_STUCK_MS 150u   /* a send under way this long: the RX thread logs the chip's TX queues once */
+/* TCP data from the phone: lwIP acknowledges every second segment at once, and the RX thread sends the ACK it only
+ * marked once no bulk IN has come for this long (or the first such segment is this old), rather than after every frame,
+ * which cost a bulk OUT per segment. The timer's 1 ms tick makes it 2-3 ms. */
+#define ACK_QUIET_MS 2u
 
 struct snd_item {
     struct rtl8821c_tx_meta m;
@@ -124,6 +128,12 @@ struct cp_wireless {
     unsigned snd_busy_qsel, snd_busy_len;
     int snd_busy_logged; /* its TX queue line is written */
     struct snd_stats snd;
+
+    /* The start's two helpers: the keys (rng, PSK, PMK) and Bluetooth's firmware and setup, beside the Wi-Fi's. */
+    pthread_t keys_thread, bt_thread;
+    int keys_running, bt_starting;
+    int keys_ok;
+    uint8_t pmk[32];
 
     /* WLAN RX + watchdog thread */
     volatile int stop;
@@ -348,8 +358,7 @@ static void cb_rand(void *user, uint8_t *out, size_t len)
 static void cb_sta_authorized(void *user, const uint8_t sta_mac[6])
 {
     struct cp_wireless *w = user;
-    LOGI(TAG, "iPhone %02x:%02x:%02x:%02x:%02x:%02x authorized on 5 GHz AP; announcing mDNS",
-         sta_mac[0], sta_mac[1], sta_mac[2], sta_mac[3], sta_mac[4], sta_mac[5]);
+    LOGI(TAG, "iPhone authorized on 5 GHz AP; announcing mDNS");
     if (w->mdns)
         cp_mdns_announce(w->mdns);
     cp_ctrl_joined(w->ctrl);
@@ -440,31 +449,34 @@ static void *tx_thread_main(void *arg)
 static void *rx_thread_main(void *arg)
 {
     struct cp_wireless *w = arg;
-    uint8_t *buf = malloc(RTL_USB_MAX_BULK_SZ);
+    /* A transfer goes after the part of a packet the last one cut off (rtl8821c_rx_cut), kept at the start. */
+    uint8_t *buf = malloc(RTL8821C_RX_KEEP_MAX + RTL_USB_MAX_BULK_SZ);
+    size_t keep = 0;
     uint64_t last_tick = mono_ms();
     uint64_t last_rssi = last_tick;
     /* What the radio hears: probe requests say phones are in range and reception works. */
     unsigned rx_frames = 0, rx_probes = 0, rx_auth = 0, rx_bad = 0;
     uint64_t next_state = last_tick + 2000u;
     unsigned state_lines = 0;
+    uint64_t ack_since = 0; /* when TCP data came in that may have an ACK not yet sent; 0: none */
     if (!buf)
         return NULL;
     wireless_raise_prio("rx");
 
     int wait_ms = 250;
     while (!w->stop) {
-        int got = w->wlan_usb->bulk_in(w->wlan_usb, buf, RTL_USB_MAX_BULK_SZ, wait_ms);
+        int got = w->wlan_usb->bulk_in(w->wlan_usb, buf + keep, RTL_USB_MAX_BULK_SZ, wait_ms);
         uint64_t now = mono_ms();
         if (got < 0) {
             LOGW(TAG, "RTL8821CU WLAN bulk IN ended (unplugged?)");
             break;
         }
         if (got > 0) {
-            size_t off = 0;
-            while (off + RTL8821C_RX_DESC_SZ <= (size_t)got) {
+            size_t len = keep + (size_t)got, off = 0;
+            while (off + RTL8821C_RX_DESC_SZ <= len) {
                 struct rtl8821c_rx_info info;
                 size_t poff = 0, noff = 0;
-                if (rtl8821c_parse_rx_desc(buf + off, (size_t)got - off, &info, &poff, &noff) != 0)
+                if (rtl8821c_parse_rx_desc(buf + off, len - off, &info, &poff, &noff) != 0)
                     break;
                 if (info.is_c2h) /* TX reports of frames sent to the phone, among others */
                     rtl8821c_handle_c2h(&w->rtl, buf + off + poff, info.pkt_len);
@@ -484,12 +496,25 @@ static void *rx_thread_main(void *arg)
                     break;
                 off += noff;
             }
+            keep = rtl8821c_rx_cut(buf, len, off, (size_t)got == RTL_USB_MAX_BULK_SZ);
+            if (keep)
+                memmove(buf, buf + off, keep);
         }
         /* Reorder holes timed out, the TIM bit off: and how long the next bulk IN may wait before that is due. */
         pthread_mutex_lock(&w->rtl_lock);
         int due = ap_mlme_poll(&w->mlme, now);
         pthread_mutex_unlock(&w->rtl_lock);
         wait_ms = (due < 0 || due > 250) ? 250 : (due < 1 ? 1 : due);
+        if (cp_net_eth_acks_held(w->net)) {
+            if (!ack_since)
+                ack_since = now;
+            if (got == 0 || now - ack_since >= ACK_QUIET_MS) { /* quiet (the URB stays submitted), or held long enough */
+                cp_net_eth_flush_acks(w->net);
+                ack_since = 0;
+            } else if (wait_ms > (int)ACK_QUIET_MS) {
+                wait_ms = (int)ACK_QUIET_MS;
+            }
+        }
         snd_check_stuck(w);
         if (now >= next_state) { /* 2 s after the start, every 10 s for two minutes, then once a minute */
             next_state = now + (++state_lines <= 12u ? 10000u : 60000u);
@@ -520,7 +545,8 @@ static void *rx_thread_main(void *arg)
                  "reports for %u (1 in %u): %u acked, %u failed, %u retried (%u retries), %u reports missed, last rate "
                  "0x%02x; power save: %u held, %u sent on wake, %u PS-Polls (%u answered with a frame, %u with Null), "
                  "%u dropped, TIM %s (%u set, %u cleared, %u beacon uploads, %u failed)",
-                 rx_frames, rx_bad, rx_probes, rx_auth, st.sta_refused, st.class3_deauth, authorized ? "connected" : assoc ? "associated" : "not here",
+                 rx_frames, rx_bad, rx_probes, rx_auth,
+                 st.sta_refused, st.class3_deauth, authorized ? "connected" : assoc ? "associated" : "not here",
                  dozes, unknown, st.rx_dup, sent, st.tx_reports, AP_TX_REPORT_EVERY, tx.acked, tx.failed, tx.retried,
                  tx.retries, tx.missed, tx.last_rate, st.ps_queued, st.ps_flushed, st.ps_polls, st.ps_polled,
                  st.ps_null, st.ps_dropped, tim ? "on" : "off", st.tim_sets, st.tim_clears, bcn_up,
@@ -567,6 +593,59 @@ static void on_bt_rfcomm_closed(void *user, const char *peer_mac)
         w->cfg.on_rfcomm_closed(w->cfg.user, peer_mac);
 }
 
+/* The random generator's seed (timer jitter, ~0.25 s on the CIC), the passphrase and the WPA2 key made of it (PBKDF2,
+ * 0.3 s of the CPU): none needs the radio. */
+static void *keys_main(void *arg)
+{
+    struct cp_wireless *w = arg;
+    if (mbedtls_ctr_drbg_seed(&w->drbg, mbedtls_entropy_func, &w->entropy,
+                              (const unsigned char *)"bmw-cic-wifi", 12) == 0)
+        w->rng_ready = 1;
+    load_or_make_psk(w, w->cfg.state_dir);
+    w->keys_ok = ap_wpa2_pbkdf2_pmk(w->passphrase, w->ssid, w->pmk) == 0;
+    return NULL;
+}
+
+static const char *fw_dir_of(const struct cp_wireless *w)
+{
+    return w->cfg.fw_dir ? w->cfg.fw_dir : "/mnt/hbdebug/cpl/fw";
+}
+
+/* Bluetooth's firmware and controller setup. It stays closed: no phone can connect until bt_stack_open(). */
+static void *bt_start_main(void *arg)
+{
+    struct cp_wireless *w = arg;
+    struct bt_stack_cfg bcfg;
+    memset(&bcfg, 0, sizeof(bcfg));
+    bcfg.local_name = w->ssid;
+    bcfg.fw_dir = fw_dir_of(w);
+    bcfg.state_dir = w->cfg.state_dir;
+    bcfg.on_rfcomm_ready = on_bt_rfcomm_ready;
+    bcfg.on_rfcomm_closed = on_bt_rfcomm_closed;
+    bcfg.user = w;
+    bcfg.closed = 1;
+    w->bt = bt_stack_start(w->bt_usb, &bcfg);
+    return NULL;
+}
+
+/* Starts fn as a helper, or runs it here if no thread can be made. */
+static void helper_start(struct cp_wireless *w, pthread_t *t, int *running, void *(*fn)(void *))
+{
+    *running = pthread_create(t, NULL, fn, w) == 0;
+    if (!*running)
+        (void)fn(w);
+}
+
+/* Waits for a helper. */
+static void helper_join(pthread_t t, int *running)
+{
+    if (*running)
+        pthread_join(t, NULL);
+    *running = 0;
+}
+
+static int start_cancelled(const struct cp_wireless *w) { return w->cfg.cancelled && w->cfg.cancelled(); }
+
 static const char *g_failed = ""; /* the step the last cp_wireless_start failed at */
 
 const char *cp_wireless_failed_step(void) { return g_failed; }
@@ -595,19 +674,31 @@ struct cp_wireless *cp_wireless_start(struct rtl_usb *wlan_usb, struct bt_hci_us
 
     mbedtls_entropy_init(&w->entropy);
     mbedtls_ctr_drbg_init(&w->drbg);
-    if (mbedtls_ctr_drbg_seed(&w->drbg, mbedtls_entropy_func, &w->entropy,
-                              (const unsigned char *)"bmw-cic-wifi", 12) == 0)
-        w->rng_ready = 1;
+    helper_start(w, &w->keys_thread, &w->keys_running, keys_main);
 
-    load_or_make_psk(w, cfg->state_dir);
-
-    /* 1. Initialize RTL8821CU WLAN hardware & firmware. */
-    if (rtl8821c_init_dir(&w->rtl, wlan_usb, cfg->fw_dir ? cfg->fw_dir : "/mnt/hbdebug/cpl/fw") !=
-        0) {
+    /* 1. Initialize RTL8821CU WLAN hardware & firmware. Bluetooth's firmware loads beside the second half: the chip's
+     * power sequence and EFUSE, which both sides share, are done then. The phone is let in, and called, only once the
+     * access point is up: it looks for it as soon as it is connected. */
+    char efuse_file[300];
+    if (cfg->state_dir && cfg->state_dir[0])
+        snprintf(efuse_file, sizeof(efuse_file), "%s/wifi_efuse.bin", cfg->state_dir);
+    else
+        efuse_file[0] = '\0';
+    int rc = rtl8821c_boot_dir(&w->rtl, wlan_usb, fw_dir_of(w), efuse_file[0] ? efuse_file : NULL);
+    if (rc == 0 && start_cancelled(w))
+        goto cancelled;
+    if (rc == 0) {
+        if (bt_usb)
+            helper_start(w, &w->bt_thread, &w->bt_starting, bt_start_main);
+        rc = rtl8821c_radio_init(&w->rtl);
+    }
+    if (rc != 0) {
         g_failed = w->rtl.failed ? w->rtl.failed : "Wi-Fi init";
         LOGE(TAG, "RTL8821CU WLAN init failed: %s", g_failed);
         goto fail;
     }
+    if (start_cancelled(w))
+        goto cancelled;
     memcpy(w->bssid, w->rtl.efuse.mac, 6);
     if ((w->bssid[0] | w->bssid[1] | w->bssid[2] | w->bssid[3] | w->bssid[4] | w->bssid[5]) == 0 ||
         (w->bssid[0] & 1u)) {
@@ -619,13 +710,17 @@ struct cp_wireless *cp_wireless_start(struct rtl_usb *wlan_usb, struct bt_hci_us
     g_failed = "Wi-Fi access point";
     if (rtl8821c_start_ap(&w->rtl, w->bssid, w->channel, w->bw_mhz) != 0)
         goto fail;
+    helper_join(w->keys_thread, &w->keys_running);
+    if (!w->keys_ok)
+        goto fail;
+    if (start_cancelled(w))
+        goto cancelled;
 
     struct ap_mlme_cfg mcfg;
     memset(&mcfg, 0, sizeof(mcfg));
     memcpy(mcfg.bssid, w->bssid, 6);
     snprintf(mcfg.ssid, sizeof(mcfg.ssid), "%s", w->ssid);
-    if (ap_wpa2_pbkdf2_pmk(w->passphrase, w->ssid, mcfg.pmk) != 0)
-        goto fail;
+    memcpy(mcfg.pmk, w->pmk, sizeof(mcfg.pmk));
     rng_fill(w, mcfg.gtk, sizeof(mcfg.gtk));
     mcfg.channel = w->channel;
     mcfg.bw_mhz = w->bw_mhz;
@@ -734,30 +829,29 @@ struct cp_wireless *cp_wireless_start(struct rtl_usb *wlan_usb, struct bt_hci_us
         goto fail;
     w->rx_running = 1;
 
-    /* 6. Start Bluetooth stack (optional if bt_usb != NULL). */
+    /* 6. The access point answers: Bluetooth (optional if bt_usb != NULL) may let phones in. */
     if (bt_usb) {
         g_failed = "Bluetooth";
-        struct bt_stack_cfg bcfg;
-        memset(&bcfg, 0, sizeof(bcfg));
-        bcfg.local_name = w->ssid;
-        bcfg.fw_dir = cfg->fw_dir ? cfg->fw_dir : "/mnt/hbdebug/cpl/fw";
-        bcfg.state_dir = cfg->state_dir;
-        bcfg.on_rfcomm_ready = on_bt_rfcomm_ready;
-        bcfg.on_rfcomm_closed = on_bt_rfcomm_closed;
-        bcfg.user = w;
-        w->bt = bt_stack_start(bt_usb, &bcfg);
+        helper_join(w->bt_thread, &w->bt_starting);
         if (!w->bt) {
             LOGE(TAG, "RTL8821CU Bluetooth init failed");
             goto fail;
         }
+        if (start_cancelled(w))
+            goto cancelled;
+        bt_stack_open(w->bt);
     }
-
     LOGI(TAG, "Wireless CarPlay transport up: SSID='%s' ch=%u (%u MHz) IP=%s BT=%s", w->ssid,
          (unsigned)w->channel, (unsigned)w->bw_mhz, cp_net_eth_ipv4_text(w->net),
-         w->bt ? bt_stack_mac(w->bt) : "none");
+         w->bt ? "on" : "none");
     g_failed = "";
     return w;
 
+cancelled:
+    g_failed = "cancelled";
+    LOGI(TAG, "wireless start cancelled");
+    cp_wireless_stop(w);
+    return NULL;
 fail:
     LOGE(TAG, "wireless start failed at: %s", g_failed);
     cp_wireless_stop(w);
@@ -769,6 +863,8 @@ void cp_wireless_stop(struct cp_wireless *w)
     if (!w)
         return;
     w->stop = 1;
+    (void)helper_join(w->keys_thread, &w->keys_running);
+    (void)helper_join(w->bt_thread, &w->bt_starting);
     if (w->bt) {
         bt_stack_stop(w->bt);
         w->bt = NULL;

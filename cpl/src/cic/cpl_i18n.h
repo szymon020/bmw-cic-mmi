@@ -140,6 +140,7 @@ static const struct cpl_tr kCplTr[] = {
     {CPL_MSG_STATE_DISCONNECTED, "iPhone ist getrennt|iPhone débranché|iPhone disconnesso|El iPhone se desconectó|iPhone ontkoppeld|O iPhone desligou-se|iPhone odłączony"},
     {CPL_MSG_USB_RESTARTING, "USB wird neu gestartet...|Relance de l'USB...|Riavvio dell'USB...|Reiniciando el USB...|USB wordt herstart...|Reinício do USB...|Restartowanie USB..."},
     {CPL_MSG_NO_IPHONE, "Kein iPhone gefunden|Aucun iPhone trouvé|iPhone non trovato|No hay iPhone|Geen iPhone gevonden|Nenhum iPhone|Nie znaleziono iPhone'a"},
+    {CPL_MSG_MFI_MISSING, "Ungültiges Zertifikat|Certificat non valide|Certificato non valido|Certificado no válido|Ongeldig certificaat|Certificado inválido|Nieprawidłowy certyfikat"},
     {CPL_MSG_AIRPLAY_ERROR, "Fehler bei der Verbindung|Échec de connexion|Errore nella connessione|Fallo de conexión|Fout bij verbinden|Falha na ligação|Błąd łączenia"},
     {CPL_MSG_IPHONE_NO_CONNECT, "iPhone hat sich nicht verbunden|L'iPhone ne s'est pas connecté|L'iPhone non si è collegato|El iPhone no se ha conectado|iPhone maakte geen verbinding|O iPhone não se ligou|iPhone nie nawiązał połączenia"},
     {CPL_MSG_SESSION_ENDED, "Verbindung beendet|Session close|Sessione chiusa|La sesión terminó|Sessie afgelopen|Sessão encerrada|Koniec sesji"},

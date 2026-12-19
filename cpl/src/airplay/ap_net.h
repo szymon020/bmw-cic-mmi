@@ -50,7 +50,5 @@ void ap_net_tcp_tune(int fd);
 void ap_net_set_rcvbuf(int fd, int bytes);
 
 void ap_addr_set_port(struct ap_addr *addr, int port);
-/* "host:port" for logs. */
-void ap_addr_text(const struct ap_addr *addr, char *out, size_t out_len);
 
 #endif

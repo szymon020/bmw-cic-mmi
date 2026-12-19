@@ -6,7 +6,8 @@
  *   cicplay_rgb_start()  at display start: l1_setup (libgf objects, the lmgrShowDisplayables hook, the three
  *                        surfaces, their PCI bus addresses inside Carmine BAR2), the mailbox host block, the flip
  *                        thread runs. Nothing of L1 is taken: the plugin shows its list {CPL_L1_CID_NONE} and calls
- *                        cicplay_l1_take(). If L1 cannot be set up there is no picture: the start fails, the
+ *                        cicplay_l1_take(), or arms the flip thread to do both at the first picture
+ *                        (cicplay_l1_arm), which then does not wait for the plugin's next tick. If L1 cannot be set up there is no picture: the start fails, the
  *                        capture stays (is bound back), the plugin stops the display with a text.
  *   cicplay_rgb_poll()   every tick: CPL_RGBST_* (rgb_mailbox / cpl_paths.h); l1_tick; moves the stop on: the
  *                        surfaces are freed here, once the DSP is idle.
@@ -88,7 +89,7 @@ static struct {
     uint32_t q_seq;
     int parked_told;
     /* flip thread */
-    int thread_up;
+    int thread_up, lmgr_tried;
     volatile int active, quit;
     int thread_idle;
     volatile int flipped_any;
@@ -653,6 +654,12 @@ static void *flip_main(void *arg)
         if (R.quit)
             break;
         R.thread_idle = 0;
+        if (!R.lmgr_tried) {             /* this thread's own layermanager connection, once (cicplay_l1_arm) */
+            R.lmgr_tried = 1;
+            pthread_mutex_unlock(&R.lock);
+            l1_thread_connect();
+            pthread_mutex_lock(&R.lock);
+        }
         c.front = R.front;
         c.last_ack = R.last_ack;
         c.cfg = R.cfg_seq;
@@ -661,6 +668,8 @@ static void *flip_main(void *arg)
             c.slot_buf[i] = R.slot_buf[i];
         pthread_mutex_unlock(&R.lock);
         flip_run(&c);
+        if (R.fail_code)
+            l1_auto_back("route failed");    /* not left on screen until the plugin's next tick */
         pthread_mutex_lock(&R.lock);
         R.front = c.front;
         R.last_ack = c.last_ack;
@@ -1114,6 +1123,19 @@ int cicplay_l1_take(void)
         R.take_fail = "l1.take.unbind";
     return rc;
 }
+
+/* Right after cicplay_rgb_start: the flip thread shows {CPL_L1_CID_NONE} and takes L1 itself at the first picture fn
+ * allows, and gives the screen back as soon as fn says no, also after cicplay_l1_take (l1_layer.h l1_arm). 0 armed. */
+int cicplay_l1_arm(int (*fn)(int ev))
+{
+    if (cicplay_l1_state() == CPL_L1ST_OFF)
+        return -1;
+    return l1_arm(fn);
+}
+
+/* After cicplay_l1_release or before the plugin's own show: 0 the flip thread has shown nothing, 1 it has (HmiMain's list
+ * is to go back), 2 it has and its list is still the one shown. */
+int cicplay_l1_auto_end(void) { return R.lock_ok ? l1_auto_end() : 0; }
 
 /* Every way out of the screen: re-asserts off, L1 off, the capture bound back. Idempotent, any time. */
 void cicplay_l1_release(const char *why)

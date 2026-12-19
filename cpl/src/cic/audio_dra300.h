@@ -4,9 +4,9 @@
  * stereo) and hands the owner's frames to a dra_out. A dra_out is a jitter buffer and one writer thread on dra300_pcm (decoder 3,
  * WAVE 48 kHz / 16 bit / 2 ch; its codec guard is the only way to the DSP):
  *   - the phone's packets go into a FIFO (any thread, never blocks);
- *   - the writer takes one 504-frame pseudo pack at a time (32 + 2016 bytes: one 2 KB push buffer;
- *     pull, the default, sends 7 of them per 32 KB buffer), paced by the DSP's buffer returns and
- *     never faster than the CIC's clock + 312 ppm (100 ms or two buffers of credit), so a DSP that
+ *   - the writer cuts the FIFO into 504-frame pseudo packs (32 + 2016 bytes each) and sends pull_packs of
+ *     them per 32 KB pull buffer (CPL_DRA300_PACKS), paced by the DSP's buffer returns and
+ *     never faster than the CIC's clock + 312 ppm (four buffers of credit), so a DSP that
  *     would take data as fast as it comes cannot run away;
  *   - drift: the FIFO level (smoothed at the phone's packets) is held at the target by resampling the
  *     media to the DSP's clock, at most 2000 ppm; a backlog after a gap or a closed session is cut
@@ -15,6 +15,9 @@
  *     the media restarts when the FIFO holds the target again;
  *   - prompts are not mixed here: they play on FABNavi under connection 0x58 and the CIC mixes them
  *     over this decoder's music (voice_qnx.c);
+ *   - AAC-LC stereo at 44.1 / 48 kHz: dra_out_push_aac takes the phone's access units and decoder 3 decodes them (dra300_aac.h has the queue and the drift). The session is closed and opened again for
+ *     the other codec when the media changes between units and frames. It fails as the PCM does: the session is closed
+ *     and opened again with the same growing delay;
  *   - idle: nothing for idle_stop_ms -> decoder closed with mmipc_writer's end of stream; opened
  *     again by the next packet; a failed open is retried with a growing delay. */
 #ifndef CIC_AUDIO_DRA300_H
@@ -30,9 +33,8 @@
 #define DRA_PULL_PACKS_MAX 16        /* 16 packs of 2048 bytes fill a 32 KB pull buffer */
 
 struct dra_out_cfg {
-    int push;                        /* 0 pull (default), 1 push: dra300.push */
-    int target_ms;                   /* FIFO level the writer holds (dra300_ms.txt) */
-    int pull_packs;                  /* pull: packs per DSP buffer, 1..DRA_PULL_PACKS_MAX (dra300_packs.txt); 7 is what
+    int target_ms;                   /* FIFO level the writer holds (CPL_DRA300_MS) */
+    int pull_packs;                  /* packs per DSP pull buffer, 1..DRA_PULL_PACKS_MAX (CPL_DRA300_PACKS); 7 is what
                                       * mmipc_writer sends (73.5 ms a buffer), 16 fills it (168 ms): the DSP then holds
                                       * up to 336 ms, which plays on while the SH4 stands still (a flash reclaim) */
     int over_ms;                     /* above target + over_ms the oldest is dropped to the target */
@@ -52,6 +54,9 @@ struct dra_backend {
     int (*flush)(void *h);
     int (*query)(void *h, int wait_ms, struct dra300_pcm_stats *st);
     void (*close)(void *h, int play_out_ms);
+    void *(*open_aac)(const struct dra_out_cfg *cfg, int rate);   /* for access units; NULL: failed (logged) */
+    int (*write_unit)(void *h, const uint8_t *au, size_t len, int timeout_ms, int pad,
+                      uint32_t *pad_bytes);   /* dra300_pcm_write_unit */
 };
 
 struct dra_out;
@@ -63,6 +68,11 @@ void dra_out_stop(struct dra_out *d);
 /* Media of the current owner, 48 kHz. Never block; a full FIFO drops its oldest frames. */
 void dra_out_push_be(struct dra_out *d, const uint8_t *be, size_t frames, int channels);
 void dra_out_push_lr(struct dra_out *d, const int16_t *l, const int16_t *r, size_t frames);
+/* 1: AAC-LC stereo at this rate goes to the DSP's decoder (44100 and 48000 Hz). */
+int dra_out_takes_aac(const struct dra_out *d, int rate);
+/* One AAC-LC access unit of the current owner (2 channels, no ADTS), when dra_out_takes_aac says so; au NULL: one that
+ * was lost. One the DSP may not get goes out as silence. Never blocks. */
+void dra_out_push_aac(struct dra_out *d, int rate, const uint8_t *au, size_t len);
 /* A new owner, or the owner flushed: what is queued is dropped, the media primes again. */
 void dra_out_restart(struct dra_out *d, const char *why);
 

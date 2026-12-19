@@ -9,24 +9,6 @@
 #include "shim_image.h"
 
 pcim_stats_t pcim_stats;
-#ifdef PCIM_SEG_TIMING
-volatile pcim_segt_t pcim_segt;
-int pcim_segt_class(uint32_t bytes, uint32_t bus)
-{
-    if (bytes > 64u && bus >= PCIM_HOST_BUS_LO && bus < PCIM_HOST_BUS_HI)
-        return 5;
-    return bytes <= 64u ? 0 : bytes <= 256u ? 1 : bytes <= 1024u ? 2 : bytes <= 5120u ? 3 : 4;
-}
-void pcim_segt_clear(void)
-{
-    uint32_t i;
-    for (i = 0; i < PCIM_SEGT_CLASSES; i++)
-        pcim_segt.n[i] = pcim_segt.ticks[i] = pcim_segt.max[i] = 0u, pcim_segt.min[i] = 0xffffffffu;
-    pcim_segt.hwi_n = pcim_segt.hwi_ticks = pcim_segt.hwi_max = 0u;
-    for (i = 0; i < 2u; i++)
-        pcim_segt.gap_n[i] = pcim_segt.gap_ticks[i] = pcim_segt.gap_max[i] = 0u;
-}
-#endif
 
 #if defined(_TMS320C6X) || defined(PCIM_SIM)
 
@@ -116,19 +98,6 @@ static volatile struct {
     uint32_t t0, t_seg, t_end, yields;
 } J;
 
-#ifdef PCIM_SEG_TIMING
-static volatile uint32_t segt_t_susp;       /* when the running job gave the master away */
-static volatile int segt_kind;              /* whose transfer ended last: 0 IPC, 1 ours */
-/* interrupts off: the suspended job gets the master back now */
-static void segt_gap(void)
-{
-    uint32_t d = ht_since(segt_t_susp);
-    int k = segt_kind & 1;
-    pcim_segt.gap_n[k]++;
-    pcim_segt.gap_ticks[k] += d;
-    if (d > pcim_segt.gap_max[k]) pcim_segt.gap_max[k] = d;
-}
-#endif
 
 static void posts(int f)
 {
@@ -167,9 +136,6 @@ static int master_release(void)
         if (J.cancel)
             return job_finish(PCIM_E_CANCELLED);
         if (P.waiters == 0) {
-#ifdef PCIM_SEG_TIMING
-            segt_gap();
-#endif
             seg_go();
             return 0;
         }
@@ -193,9 +159,6 @@ static int seg_done(void)
         return job_finish(PCIM_E_CANCELLED);
     if (P.waiters > 0) {
         J.state = J_SUSP;
-#ifdef PCIM_SEG_TIMING
-        segt_t_susp = HTIME();
-#endif
         J.yields++;
         pcim_stats.yields++;
         return POST_LOCK;
@@ -224,9 +187,6 @@ static void pcim_masterok(int a4, void *arg)
             P.hwi_release = 0;
             P.hwi_done = 1;
             pcim_stats.hwi_releases++;
-#ifdef PCIM_SEG_TIMING
-            segt_kind = 1;
-#endif
             f = master_release();
         }
         HWI_RESTORE(key);
@@ -235,23 +195,10 @@ static void pcim_masterok(int a4, void *arg)
         return;
     }
     if (o == OWNER_JOB) {
-#ifdef PCIM_SEG_TIMING
-        uint32_t t_in = HTIME(), dt = ht_since(J.t_seg), c = (uint32_t)pcim_segt_class(J.seg[J.i].n, J.seg[J.i].bus);
-        pcim_segt.n[c]++;
-        pcim_segt.ticks[c] += dt;
-        if (dt < pcim_segt.min[c]) pcim_segt.min[c] = dt;
-        if (dt > pcim_segt.max[c]) pcim_segt.max[c] = dt;
-#endif
         P.owner = OWNER_NONE;
         f = seg_done();
         HWI_RESTORE(key);
         posts(f);
-#ifdef PCIM_SEG_TIMING
-        dt = ht_since(t_in);
-        pcim_segt.hwi_n++;
-        pcim_segt.hwi_ticks += dt;
-        if (dt > pcim_segt.hwi_max) pcim_segt.hwi_max = dt;
-#endif
         return;
     }
     HWI_RESTORE(key);
@@ -259,9 +206,6 @@ static void pcim_masterok(int a4, void *arg)
     key = HWI_OFF();
     if (o == OWNER_IPC) {
         P.owner = OWNER_NONE;
-#ifdef PCIM_SEG_TIMING
-        segt_kind = 0;
-#endif
         f = master_release();
     } else if (o == OWNER_IPC_NOLOCK) {
         P.owner = OWNER_NONE;
@@ -487,9 +431,6 @@ static void release(void)
 {
     uint32_t key = HWI_OFF();
     int f;
-#ifdef PCIM_SEG_TIMING
-    segt_kind = 1;
-#endif
     f = master_release();
     HWI_RESTORE(key);
     posts(f);

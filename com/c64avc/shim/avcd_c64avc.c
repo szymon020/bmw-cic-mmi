@@ -33,7 +33,6 @@ typedef struct avcd_c64_ctx {
     void          *l2_scr_owned;
     void          *sdram;
     int            have_sps;
-    uint32_t       early_inv_y;   /* luma rows already L2-invalidated for early output */
     uint8_t       *chg_rows;
     uint32_t       chg_rows_cap;
     avcd_c64avc_row_fn row_fn;    /* avcd_c64avc.h */
@@ -264,7 +263,6 @@ uint32_t avcd_decode(avcd_t *d, const uint8_t *buf, uint32_t len, uint32_t ts,
         return 0;
     }
 
-    ctx->early_inv_y = 0u;
     ctx->out_serial = 0u;       /* (only a call that returns a picture names one) */
     memset(&frame, 0, sizeof(frame));
     rc = c64avc_decode_annexb(ctx->dec, buf, len, ts, &frame);
@@ -491,40 +489,3 @@ void avcd_chg_forget(avcd_t *d)
     }
 }
 
-#if defined(RGBOUT_EARLY) && RGBOUT_EARLY
-int avcd_early(avcd_t *d, avcd_early_t *e)
-{
-    avcd_c64_ctx_t *ctx;
-    uint32_t mb_done = 0u;
-    if (!d || !d->obj || d->display_order) {
-        return 0;
-    }
-    ctx = (avcd_c64_ctx_t *)d->obj;
-    if (!c64avc_get_early(ctx->dec, &e->src_y, &e->src_uv, &e->y_strd, &e->uv_strd,
-                          &e->wd, &e->ht, &mb_done)) {
-        return 0;
-    }
-    if (mb_done == 0u) {
-        return 0;
-    }
-    e->mb_rows = mb_done;
-#ifdef _TMS320C6X
-    /* Invalidate newly finalized rows (up to mb_done*16 - 4) before rgbout reads SDRAM */
-    {
-        uint32_t safe_y = mb_done * 16u > 4u ? mb_done * 16u - 4u : 0u;
-        if (safe_y > ctx->early_inv_y) {
-            uint32_t dy = safe_y - ctx->early_inv_y;
-            cache_inv_range(e->src_y + ctx->early_inv_y * e->y_strd, dy * e->y_strd);
-            cache_inv_range(e->src_uv + (ctx->early_inv_y >> 1) * e->uv_strd, (dy >> 1) * e->uv_strd);
-            ctx->early_inv_y = safe_y;
-        }
-    }
-#endif
-    return 1;
-}
-
-int avcd_early_complete(avcd_t *d)
-{
-    return d && d->obj ? 1 : 0;
-}
-#endif

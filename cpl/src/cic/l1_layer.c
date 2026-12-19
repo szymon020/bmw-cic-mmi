@@ -14,6 +14,10 @@
  *  - HmiMain's lmgrShowDisplayables import (its GOT slot, by name, through the link map): a list with cid 28 hands
  *    back BEFORE the original call and blocks L1 until HmiMain has shown lists without 28 for g_l1t.unblock_ms; any
  *    other list on display 0 is followed by a re-assert while taken. No slot found: no L1.
+ *  - The first picture (l1_arm): the flip thread shows the list {CPL_L1_CID_NONE} and takes L1 itself, over its own
+ *    layermanager connection, so that it does not wait for the plugin's next job in HmiMain's executor. Until that job
+ *    comes, a list of HmiMain's over ours is answered with ours in the hook, and after a give-back ours comes up again
+ *    from the flip thread once the plugin's checks allow it (l1_layer.h, l1_arm).
  *  - Process exit (atexit) and fatal signals (chained to the handler that was there) hand back too.
  *  - L1M / L1DA / L1EM: devg-carmine's carmine_layer_set_surface (0x22f60) never sets L1M.L1C (8 bpp) and
  *    unconditionally ORs 3 into L1's L1EM shadow (piVar13[6]), permanently latching L1EM.CAOFS = 2 (+2 bytes/line,
@@ -48,9 +52,10 @@
 #define L1_GF_LIB "/usr/lib/libgf.so.1"
 #define L1_LMGR_LIB "/usr/lib/libproject_qnxapp_collect_srvlayermanager_client.so"
 #define L1_CID_VIDEO 28
+#define L1_CID_MENU 256               /* HmiMain's own surface */
 #define L1_SHOW_NAME "lmgrShowDisplayables"
 
-struct l1_timing g_l1t = {100, 1000, 60000, 1000};
+struct l1_timing g_l1t = {100, 1000, 60000, 1000, 20, 300};
 struct l1_api g_l1api;
 
 /* ---------------- ELF, for the hook ---------------- */
@@ -92,6 +97,8 @@ enum { L1_DT_NULL = 0, L1_DT_PLTRELSZ = 2, L1_DT_STRTAB = 5, L1_DT_SYMTAB = 6, L
 
 /* ---------------- state ---------------- */
 enum { A_TAKE, A_FLIP, A_HMI, A_OWN, A_TIMER, A_N };
+/* l1_arm: not armed, waiting for a picture, our list shown, given back, taken over by the plugin (its list, menu alpha 0) */
+enum { AUTO_OFF, AUTO_ARMED, AUTO_SHOWN, AUTO_BACK, AUTO_HELD };
 static const char *const k_assert_name[A_N] = {"take", "flip", "HmiMain show", "own show", "timer"};
 
 static pthread_mutex_t g_l1m = PTHREAD_MUTEX_INITIALIZER;   /* every libgf call and the fields of L1S */
@@ -124,6 +131,20 @@ static struct {
     int l1c_logged, l1em_logged;
     unsigned long l1c_fixes, l1c_joined, stats_l1c;
     unsigned long hmi_shows;             /* HmiMain's lists on display 0 through the hook (cicplay_l1_hmi_shows) */
+    /* the first picture without the plugin (l1_arm) */
+    volatile int autost;                 /* AUTO_* */
+    l1_auto_fn auto_fn;
+    int lmgr_conn;                       /* the flip thread's layermanager connection: 1 there, 0 none */
+    unsigned long auto_shows;            /* hmi_shows when our list went up: the same: ours is still shown */
+    long long auto_ms;                   /* auto_fn last asked then */
+    /* Our list up again without the plugin's job (AUTO_BACK: the flip thread's own show given back by it or by a cid 28
+     * list): allowed until l1_take, l1_handback or l1_auto_end. auto_fn has said yes since again_yes_ms (0: not); it has
+     * to for again_hold ms (doubled by a quick give-back, AUTO_AGAIN_*). auto_up_ms: when ours last went up. */
+    volatile int again;
+    long long again_yes_ms, auto_up_ms;
+    unsigned again_hold;
+    unsigned long agains, answers, answer_fails;   /* shown again from AUTO_BACK; HmiMain's lists answered with ours */
+    int menu_off;                        /* HmiMain's menu surface has alpha 0 for the plugin's list (l1_take .. l1_handback) */
     uint32_t ycc_saved[6];               /* L1YCR0..L1YCB1 applied before our take (the camera's matrix) */
     int ycc_have, ycc_logged;
     long long post_ms;                   /* l1_tick logs L1's applied state then (after a hand-back, a cid 28 list) */
@@ -221,6 +242,8 @@ static int l1_load(void)
 #undef SYM
     if (missing)
         return -1;
+    g_l1api.connect = (lmgr_connect_fn)dlsym(lm, "lmgrComponentConnect");
+    g_l1api.opacity = (lmgr_opacity_fn)dlsym(lm, "lmgrSetOpacity");
     L1S.api_ok = 1;
     return 0;
 }
@@ -801,12 +824,32 @@ static void handlers_install(void)
 }
 
 /* ---------------- the hook ---------------- */
+static void auto_answer_locked(void);
+static void auto_gone_locked(void);
+
+/* HmiMain's list, with the menu in front (on top) if only the plugin's alpha 0 keeps it out, and its opacity back. */
+static int show_with_menu(int *cids, int n, int display)
+{
+    int list[33], i, rc;
+    if (n < 0 || n > 32)
+        return L1S.real_show(cids, n, display);
+    list[0] = L1_CID_MENU;
+    for (i = 0; i < n; i++)
+        list[i + 1] = cids[i];
+    rc = L1S.real_show(list, n + 1, display);
+    g_l1api.opacity(L1_CID_MENU, 255, display);
+    return rc;
+}
+
 static int l1_show_hook(int *cids, int n, int display)
 {
-    int i, has28 = 0, rc;
-    for (i = 0; cids && i < n && i < 64; i++)
+    int i, has28 = 0, has_menu = 0, add, rc;
+    for (i = 0; cids && i < n && i < 64; i++) {
         if (cids[i] == L1_CID_VIDEO)
             has28 = 1;
+        if (cids[i] == L1_CID_MENU)
+            has_menu = 1;
+    }
     if (has28) {
         pthread_mutex_lock(&g_l1m);
         L1S.last28_ms = l1_now_ms();
@@ -821,19 +864,29 @@ static int l1_show_hook(int *cids, int n, int display)
         if (display == 0)
             L1S.hmi_shows++;
         handback_locked("HmiMain shows cid 28");
+        add = display == 0 && L1S.menu_off && !has_menu && g_l1api.opacity;
+        if (L1S.autost == AUTO_HELD)
+            L1S.autost = AUTO_BACK;      /* told to the plugin also if the camera is gone again before its next job */
+        else if (L1S.autost == AUTO_SHOWN)
+            auto_gone_locked();          /* the flip thread's own show: ours again after the view (auto_again_locked) */
         if (display == 0 && L1S.post_logged < 10) {
             L1S.post_ms = l1_now_ms() + 1500;
             L1S.post_why = "1.5 s after HmiMain's cid 28 list (camera / video)";
         }
         pthread_mutex_unlock(&g_l1m);
-        return L1S.real_show(cids, n, display);
+        return add ? show_with_menu(cids, n, display) : L1S.real_show(cids, n, display);
     }
-    rc = L1S.real_show(cids, n, display);
+    pthread_mutex_lock(&g_l1m);
+    add = display == 0 && cids && L1S.autost == AUTO_BACK && L1S.menu_off && !has_menu && g_l1api.opacity;
+    pthread_mutex_unlock(&g_l1m);
+    rc = add ? show_with_menu(cids, n, display) : L1S.real_show(cids, n, display);
     if (display == 0) {
         pthread_mutex_lock(&g_l1m);
         L1S.last_no28_ms = l1_now_ms();
         L1S.last_list_28 = 0;
         L1S.hmi_shows++;
+        if (L1S.autost == AUTO_SHOWN && L1S.asserting && !L1S.blocked)
+            auto_answer_locked();        /* the flip thread's own show: no job of the plugin's puts ours back soon */
         if (L1S.asserting)
             assert_locked(A_HMI);
         pthread_mutex_unlock(&g_l1m);
@@ -1119,6 +1172,8 @@ int l1_setup(struct l1_surface s[L1_NSURF], const char **code)
         s[i] = L1S.s[i];
     L1S.mode_on = 1;
     L1S.want = L1S.asserting = L1S.paused = 0;
+    L1S.autost = AUTO_OFF;
+    L1S.again = 0;
     L1S.nopic = 1;
     L1S.front = 0;
     L1S.ycc = 0;
@@ -1147,24 +1202,15 @@ void l1_surfaces_free(void)
         LOGI(TAG, "the L1 surfaces freed");
     }
     L1S.mode_on = L1S.want = L1S.paused = L1S.blocked = 0;
+    L1S.again = 0;
+    if (L1S.autost == AUTO_ARMED)
+        L1S.autost = AUTO_OFF;
     pthread_mutex_unlock(&g_l1m);
 }
 
 uint32_t l1_fmt(void)
 {
-    char b[8];
-    unsigned v = L1_ORDER_DEFAULT;
-    FILE *f = fopen(CPL_L1_ORDER_TXT, "r");
-    if (f) {
-        size_t n = fread(b, 1, sizeof b - 1, f);
-        fclose(f);
-        b[n] = 0;
-        if (b[0] >= '0' && b[0] <= '7' && (b[1] == 0 || b[1] == '\n' || b[1] == '\r' || b[1] == ' '))
-            v = (unsigned)(b[0] - '0');
-        else
-            LOGW(TAG, "l1.order.refused: " CPL_L1_ORDER_TXT " holds \"%.6s\", not 0..7: order %u", b, L1_ORDER_DEFAULT);
-    }
-    return CPR_FMT_YCC422 | CPR_FMT_ORDER(v & 3u) | ((v & 4u) ? CPR_FMT_SWAPC : 0u) | CPR_FMT_LIM;
+    return CPR_FMT_YCC422 | CPR_FMT_ORDER(L1_ORDER) | CPR_FMT_LIM;
 }
 
 /* ---------------- run time ---------------- */
@@ -1176,6 +1222,10 @@ int l1_take(void)
         rc = -1;
     } else {
         L1S.want = 1;
+        L1S.menu_off = 1;
+        L1S.again = 0;
+        /* the plugin's from here on; its checks are asked on */
+        L1S.autost = L1S.auto_fn && L1S.lmgr_conn && g_l1api.opacity ? AUTO_HELD : AUTO_OFF;
         if (L1S.blocked || L1S.paused || L1S.nopic)
             rc = 1;                      /* taken at the next picture (l1_flip) or by the plugin after the unblock */
         else if (!L1S.asserting)
@@ -1183,8 +1233,10 @@ int l1_take(void)
         else
             assert_locked(A_OWN);
     }
-    if (rc < 0)
+    if (rc < 0) {
         L1S.want = 0;
+        L1S.autost = AUTO_OFF;
+    }
     pthread_mutex_unlock(&g_l1m);
     return rc;
 }
@@ -1194,7 +1246,232 @@ void l1_handback(const char *why)
     pthread_mutex_lock(&g_l1m);
     L1S.want = 0;
     L1S.paused = 0;
+    L1S.menu_off = 0;                    /* the plugin puts HmiMain's alpha back next */
+    L1S.again = 0;                       /* the screen is the plugin's to show again */
+    if (L1S.autost == AUTO_ARMED || L1S.autost == AUTO_HELD)
+        L1S.autost = AUTO_OFF;           /* shown or given back already: until the plugin has seen it (l1_auto_end) */
     handback_locked(why);
+    pthread_mutex_unlock(&g_l1m);
+}
+
+/* ---------------- the first picture, and the way back, without the plugin's job (l1_arm) ---------------- */
+void l1_thread_connect(void)
+{
+    const char *asn = getenv("LMGR_ASN");
+    int rc;
+    if (!g_l1api.connect || (asn && asn[0] == '1')) {
+        /* the Asian units' client attaches gf layers of its own at each connect: not from here */
+        LOGW(TAG, "l1.auto.no_connection: %s: the first picture waits for the plugin's job",
+             g_l1api.connect ? "Asian layermanager client" : "no lmgrComponentConnect");
+        return;
+    }
+    rc = g_l1api.connect();
+    L1S.lmgr_conn = rc == 0;
+    if (rc == 0)
+        LOGI(TAG, "flip thread connected to layermanager");
+    else
+        LOGW(TAG, "l1.auto.connect: lmgrComponentConnect rc %d on the flip thread: the first picture waits for the "
+                  "plugin's job", rc);
+}
+
+int l1_arm(l1_auto_fn fn)
+{
+    int rc = -1;
+    pthread_mutex_lock(&g_l1m);
+    if (L1S.mode_on && fn && !L1S.asserting) {
+        L1S.auto_fn = fn;
+        L1S.autost = AUTO_ARMED;
+        L1S.again = 0;
+        L1S.again_yes_ms = L1S.auto_up_ms = 0;
+        L1S.again_hold = g_l1t.again_ms;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&g_l1m);
+    return rc;
+}
+
+int l1_auto_end(void)
+{
+    int st;
+    pthread_mutex_lock(&g_l1m);
+    st = L1S.autost == AUTO_SHOWN ? (L1S.hmi_shows == L1S.auto_shows ? 2 : 1) : L1S.autost == AUTO_BACK ? 1 : 0;
+    L1S.autost = AUTO_OFF;
+    L1S.again = 0;
+    pthread_mutex_unlock(&g_l1m);
+    return st;
+}
+
+static void unblock_locked(long long now);
+
+#define AUTO_AGAIN_QUICK_MS 2000   /* ours given back this soon after it went up: the next wait for a yes doubles */
+#define AUTO_AGAIN_MAX_MS 3000     /* the longest such wait */
+
+/* Ours given back from the flip thread's own show (AUTO_BACK): it may come up again (auto_again_locked) once the
+ * plugin's checks have said yes for again_hold ms. A show that lasted less than AUTO_AGAIN_QUICK_MS doubles the wait:
+ * checks that keep changing their mind do not show and hide the picture every few polls. */
+static void again_arm_locked(void)
+{
+    long long now = l1_now_ms();
+    unsigned base = g_l1t.again_ms, max = base > AUTO_AGAIN_MAX_MS ? base : AUTO_AGAIN_MAX_MS;
+    if (L1S.auto_up_ms && now - L1S.auto_up_ms < AUTO_AGAIN_QUICK_MS)
+        L1S.again_hold = L1S.again_hold < base ? base : L1S.again_hold > max / 2 ? max : L1S.again_hold * 2;
+    else
+        L1S.again_hold = base;
+    L1S.again = 1;
+    L1S.again_yes_ms = 0;
+}
+
+/* The screen goes back (flip thread): the capture first, then a list with the menu and the camera's layer, unless our own
+ * first show was up and HmiMain has shown a list over it. Under the plugin's show the menu has alpha 0, which is in no
+ * list of HmiMain's and transparent in ours: its opacity back too. The plugin's next job has HmiMain apply its real one.
+ * again: from the flip thread's own show (not the plugin's), ours may come up again without the job
+ * (auto_again_locked). */
+static void auto_back_locked(const char *why, int again)
+{
+    static int cids[2] = {L1_CID_MENU, L1_CID_VIDEO};
+    int held = L1S.autost == AUTO_HELD, rc = 0, rc2 = 0, list = held || L1S.hmi_shows == L1S.auto_shows;
+    L1S.want = 0;
+    L1S.autost = AUTO_BACK;
+    handback_locked(why);
+    if (list)
+        rc = L1S.real_show(cids, 2, 0);
+    if (held)
+        rc2 = g_l1api.opacity(L1_CID_MENU, 255, 0);
+    /* Ours may come up again without the job, also after the plugin's take: its next job, which would show the picture
+     * again or hand the screen back (l1_handback ends this), can wait seconds in HmiMain's executor while the CIC starts
+     * (19 s seen, the user back on CarPlay's page for 5.5 s of it with no picture). With the executor free the job
+     * comes well within again_ms. */
+    if (again)
+        again_arm_locked();
+    else
+        L1S.again = 0;
+    LOGI(TAG, "screen given back without the plugin's job (%s): %s rc %d, menu opacity rc %d%s", why,
+         list ? "list {256, 28}" : "HmiMain's own list is up", rc, rc2,
+         L1S.again ? "; ours again once the plugin's checks say yes" : "");
+}
+
+/* The hook, a cid 28 list over the flip thread's own show (handed back already, blocked): given back, ours again once
+ * the view is over (auto_again_locked). */
+static void auto_gone_locked(void)
+{
+    L1S.want = 0;
+    L1S.autost = AUTO_BACK;
+    again_arm_locked();
+}
+
+/* Our list {CPL_L1_CID_NONE} over the flip thread's own connection, then L1: the plugin's show step. 0 up; 1 the list
+ * refused (nothing changed); -1 the take failed (given back, not tried again by the flip thread). */
+static int auto_up_locked(const char *why)
+{
+    static int cid = CPL_L1_CID_NONE;
+    int rc = L1S.real_show(&cid, 1, 0);
+    if (rc != 0) {
+        LOGW(TAG, "l1.auto.show: list {%d} from the flip thread (%s): rc %d: the plugin's job shows the picture", cid,
+             why, rc);
+        return 1;
+    }
+    L1S.auto_shows = L1S.hmi_shows;
+    L1S.auto_ms = L1S.auto_up_ms = l1_now_ms();
+    L1S.autost = AUTO_SHOWN;
+    L1S.want = 1;
+    if (take_locked(why) != 0) {
+        auto_back_locked("take failed", 0);
+        return -1;
+    }
+    return 0;
+}
+
+/* A picture is in the front surface and L1 is not taken: the plugin's show step, here. 0, or L1_FLIP_TAKE_FAILED. */
+static int auto_show_locked(void)
+{
+    int rc;
+    if (!L1S.lmgr_conn || L1S.blocked || L1S.paused || L1S.nopic || L1S.asserting || !L1S.auto_fn(CPL_L1AUTO_MAY))
+        return 0;                        /* asked again at the next flip, or the plugin's job shows it */
+    rc = auto_up_locked("first picture, without the plugin's job");
+    if (rc > 0) {
+        L1S.autost = AUTO_OFF;
+        return 0;
+    }
+    if (rc < 0)
+        return L1_FLIP_TAKE_FAILED;
+    L1S.auto_fn(CPL_L1AUTO_SHOWN);
+    return 0;
+}
+
+/* The hook, on HmiMain's thread right after its own list (without cid 28) went over the flip thread's show: the
+ * plugin's job would put ours back (show list, menu hold), but it can wait seconds in HmiMain's executor. Ours again at
+ * once if the checks still say yes, else the screen back (no list: HmiMain's is up). */
+static void auto_answer_locked(void)
+{
+    static int cid = CPL_L1_CID_NONE;
+    int rc;
+    L1S.auto_ms = l1_now_ms();
+    if (!L1S.auto_fn(CPL_L1AUTO_MAY)) {
+        auto_back_locked("HmiMain showed a list over ours and the plugin's checks say no", 1);
+        return;
+    }
+    rc = L1S.real_show(&cid, 1, 0);
+    if (rc != 0) {
+        if (L1S.answer_fails++ < 5)
+            LOGW(TAG, "l1.auto.answer: list {%d} after HmiMain's own: rc %d: HmiMain's list stays over the picture "
+                      "until the plugin's job", cid, rc);
+        return;
+    }
+    L1S.auto_shows = L1S.hmi_shows;
+    L1S.answers++;
+    if (L1S.answers <= 10 || L1S.answers % 100 == 0)
+        LOGI(TAG, "HmiMain showed a list over ours (no job of the plugin's yet): list {%d} again (%lu)", cid,
+             L1S.answers);
+}
+
+/* Given back from the flip thread's own show (AUTO_BACK, again): ours up again, as at the first picture, once the
+ * plugin's checks have said yes for again_hold ms without a no in between. Never while blocked (cid 28) or paused. The
+ * unblock is checked here too: l1_tick's poll on the HMI thread can wait as long as the plugin's job. */
+static void auto_again_locked(long long now)
+{
+    long long yes_ms;
+    L1S.auto_ms = now;
+    unblock_locked(now);
+    if (!L1S.mode_on || !L1S.lmgr_conn || L1S.blocked || L1S.paused || L1S.nopic || L1S.asserting ||
+        !L1S.auto_fn(CPL_L1AUTO_MAY)) {
+        L1S.again_yes_ms = 0;
+        return;
+    }
+    if (!L1S.again_yes_ms) {
+        L1S.again_yes_ms = now ? now : 1;
+        return;
+    }
+    yes_ms = now - L1S.again_yes_ms;
+    if (yes_ms < (long long)L1S.again_hold)
+        return;
+    L1S.again_yes_ms = 0;
+    L1S.again = 0;                       /* up, or the list refused / the take failed: then the plugin's job shows it */
+    if (auto_up_locked("picture again, without the plugin's job") == 0) {
+        L1S.agains++;
+        LOGI(TAG, "our list shown again without the plugin's job: its checks said yes for %lld ms (%lu)", yes_ms,
+             L1S.agains);
+    }
+}
+
+static void auto_watch(long long now)
+{
+    pthread_mutex_lock(&g_l1m);
+    if (L1S.autost == AUTO_SHOWN || (L1S.autost == AUTO_HELD && !L1S.blocked)) {
+        L1S.auto_ms = now;
+        if (!L1S.auto_fn(CPL_L1AUTO_MAY))
+            auto_back_locked("the plugin's checks say no: camera, video or page", 1);
+    } else if (L1S.autost == AUTO_BACK && L1S.again) {
+        auto_again_locked(now);
+    }
+    pthread_mutex_unlock(&g_l1m);
+}
+
+void l1_auto_back(const char *why)
+{
+    pthread_mutex_lock(&g_l1m);
+    if (L1S.autost == AUTO_SHOWN || (L1S.autost == AUTO_HELD && !L1S.blocked))
+        auto_back_locked(why, 0);        /* the route ends */
+    L1S.again = 0;
     pthread_mutex_unlock(&g_l1m);
 }
 
@@ -1288,6 +1565,8 @@ int l1_flip(int idx, uint32_t ycc)
             rc = L1_FLIP_LATE;
         }
     }
+    if (rc == 0 && L1S.autost == AUTO_ARMED)
+        rc = auto_show_locked();
     pthread_mutex_unlock(&g_l1m);
     return rc;
 }
@@ -1295,6 +1574,9 @@ int l1_flip(int idx, uint32_t ycc)
 void l1_timer(void)
 {
     long long now = l1_now_ms();
+    if ((L1S.autost == AUTO_SHOWN || L1S.autost == AUTO_HELD || (L1S.autost == AUTO_BACK && L1S.again)) &&
+        now - L1S.auto_ms >= (long long)g_l1t.auto_ms)
+        auto_watch(now);
     if (!L1S.asserting || now - L1S.last_assert_ms < (long long)g_l1t.timer_ms)
         return;
     pthread_mutex_lock(&g_l1m);
@@ -1387,7 +1669,7 @@ int l1_state(void)
     int st;
     pthread_mutex_lock(&g_l1m);
     unblock_locked(l1_now_ms());
-    st = !L1S.mode_on ? L1ST_OFF : L1S.blocked ? L1ST_BLOCKED : L1S.paused ? L1ST_PAUSED : L1S.asserting ? L1ST_TAKEN : L1ST_READY;
+    st = !L1S.mode_on ? L1ST_OFF : L1S.blocked ? L1ST_BLOCKED : L1S.autost == AUTO_BACK ? L1ST_GIVEN : L1S.paused ? L1ST_PAUSED : L1S.asserting ? L1ST_TAKEN : L1ST_READY;
     pthread_mutex_unlock(&g_l1m);
     return st;
 }
@@ -1419,6 +1701,8 @@ void l1_test_reset(void)
     L1S.objs = 0;
     L1S.objs_fail = NULL;
     L1S.mode_on = L1S.want = L1S.asserting = L1S.unbound = L1S.blocked = L1S.paused = 0;
+    L1S.autost = AUTO_OFF;
+    L1S.again = 0;
     L1S.last28_ms = L1S.last_no28_ms = 0;
     L1S.last_list_28 = L1S.disable_pending = 0;
     memset(L1S.s, 0, sizeof L1S.s);

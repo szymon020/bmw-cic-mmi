@@ -1,7 +1,7 @@
 /*
  * Generic raw-Ethernet lwIP network interface for the wireless SoftAP
- * (dual-stack IPv4 + IPv6 link-local, with batched RX delivery and optional
- * TCP ACK flushing mirroring cp_net.c).
+ * (dual-stack IPv4 + IPv6 link-local, with batched RX delivery and TCP ACKs
+ * flushed when the receiver says the phone has gone quiet).
  */
 #ifndef CP_NET_ETH_H
 #define CP_NET_ETH_H
@@ -32,10 +32,18 @@ void cp_net_eth_stop(struct cp_net_eth *e);
  * Safe to call from the Wi-Fi RX thread; acquires the lwIP core lock. */
 void cp_net_eth_rx(struct cp_net_eth *e, const uint8_t *frame, size_t len);
 
-/* Batched RX for aggregated USB transfers: copies frames into pool pbufs, then
- * delivers the whole batch under one core lock and flushes delayed TCP ACKs. */
+/* Batched RX: copies frames into pool pbufs, then delivers the whole batch under one core lock. */
 void cp_net_eth_rx_batch(struct cp_net_eth *e, const uint8_t *const *frames, const size_t *lens,
                          size_t count);
+
+/* TCP ACKs. lwIP acknowledges every second data segment at once and only marks the other one (TF_ACK_DELAY), for its
+ * 250 ms timer. The receiver calls cp_net_eth_flush_acks() once the phone has gone quiet, so a burst of segments costs
+ * about one ACK per two, and the last one is not left for the timer. Neither rx call flushes.
+ * cp_net_eth_acks_held: TCP data has come in since the last flush (an ACK may be marked but not sent).
+ * cp_net_eth_flush_acks: sends every marked ACK now (takes the core lock); nothing if none can be held. Both from
+ * the thread that calls the rx functions. */
+int cp_net_eth_acks_held(const struct cp_net_eth *e);
+void cp_net_eth_flush_acks(struct cp_net_eth *e);
 
 /* What went through the netif. The TCP ones come from the headers of the frames themselves (per connection, the next
  * sequence number expected), not from lwIP: nothing changes in lwIP or on the wired netif. */

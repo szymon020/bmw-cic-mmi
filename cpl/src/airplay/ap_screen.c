@@ -303,7 +303,6 @@ static void *screen_main(void *arg)
 {
     struct ap_screen *sc = arg;
     struct ap_addr peer;
-    char text[72];
     /* 4-byte aligned so ap_poly1305_sh4.S takes its word-load fast path on AAD. */
     uint32_t header_words[HEADER_LEN / 4];
     uint8_t *header = (uint8_t *)header_words;
@@ -318,8 +317,7 @@ static void *screen_main(void *arg)
         return NULL;
     sc->fd = fd;
     ap_net_tcp_tune(fd);
-    ap_addr_text(&peer, text, sizeof(text));
-    LOGI(TAG, "screen stream type=%d connected from %s", sc->type, text);
+    LOGI(TAG, "screen stream type=%d connected", sc->type);
     uint64_t last_rx_ns = ap_monotonic_ns();
 
     while (!atomic_load(&sc->closed)) {

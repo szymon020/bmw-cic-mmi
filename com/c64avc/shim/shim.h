@@ -66,10 +66,6 @@ extern const uint8_t *shim_host_l2_image;
 extern uint32_t shim_host_l2_bytes;
 extern int shim_host_l2_part;
 extern int (*shim_host_waiter)(void);   /* somebody waits for the pool (the DSP: the semaphore's queue) */
-/* early rows (RGBOUT_EARLY): the smallest decode call that may write rows early; called after the rows of a hand-over
- * were converted into strips over the L2 code (a test must know the strips changed it before the code is checked) */
-extern void (*shim_host_after_early)(void);
-extern uint32_t shim_host_early_min;
 /* right before every decode call and at the end of every row hook: decoder runs next. L2 code region check */
 extern void (*shim_host_on_run)(void *codec, int start);
 /* c64avc: at every row callback of the decoder (shim.c row_fn), before rgbout converts the rows y_start ..

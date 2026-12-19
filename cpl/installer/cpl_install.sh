@@ -1,7 +1,7 @@
 # CPPlugin (CarPlay) installer, sourced by the stick's copie_scr.sh. It shares that script's shell: $USB, $PLUG,
 # $V (dspload, for byte compares and the DSP image), inst (copy if different, verify, atomic rename), flush and
 # CHANGED (1 when anything was installed; copie_scr.sh then reboots once). An error stops the rest of this part
-# (CPL_INSTALL_STOPPED).
+# (CPL_INSTALL_STOPPED, CPL_FAILED=1). prog "<pct> <text>" reports each step (copie_scr.sh's: the install menu's bar).
 #
 #   HDD   /mnt/hbdebug/cpl         : auxsrc, libcicplay.so, mfi/certificate.p7b + identity.pk8 (from the stick's MFI/)
 #   HDD   /mnt/hbdebug/cpl/icons   : OEM exit icon PNGs + optional label.txt (from the stick's ICONS/, if present)
@@ -11,41 +11,20 @@
 #   logs  /mnt/hbdebug/cpl/logs/*  -> stick CPLOGS/<n>/ (then deleted from the CIC), with sloginfo and a
 #         copy of /mnt/hbdebug/core (cpl_logs below)
 #   HDD   /mnt/hbdebug/cpl/<switch> : the files of $USB/CPLSET/ named in CPL_SWITCHES (below), as the stick says:
-#         one that is not on the stick is removed. Files not in the list (logs.on, vlead_ms.txt, ...) are never touched.
-#         One-shot ones (CPL_ONCE: aecrec.on) are renamed <name>.used on the stick once installed.
+#         one that is not on the stick is removed. Files not in the list (switch files no code reads any more) are
+#         never touched.
 # The AirPlay/lockdown state in /mnt/hbdebug/cpl/state is never touched.
 
 # Switch files the stick sets. logs.on, name.txt, drive.txt and buttons.txt are only ever set from the stick, never
 # removed (drive.txt: 0 LHD, 1 RHD; buttons.txt: button remappings; without one on the stick the car keeps what it has).
 CPL_SET_ONLY="logs.on name.txt drive.txt buttons.txt"
-# aecrec.all: every call recorded (both voices) while the stick carries it; put on a stick by hand, never by the build.
-CPL_SWITCHES="dra300.push dra300_ms.txt dra300_packs.txt dbglvl.txt delack.on ackevery.txt txsync.on txbatch.on dspflags.txt early.on dump.on procs.on nosvs.on aecrec.all"
+CPL_SWITCHES="nosvs.on"
 [ -f "$USB/CPLSET/switches.list" ] && CPL_SWITCHES="$CPL_SWITCHES $(cat "$USB/CPLSET/switches.list")"
-# One-shot switches: installed from the stick, then renamed <name>.used on it so re-inserting the stick to collect
-# logs neither re-arms it nor removes an unused switch; a stick with neither removes the CIC's copy. aecrec.on records
-# the next call (both voices).
-CPL_ONCE="aecrec.on"
 
 cpl_switches() {
     for N in $CPL_SET_ONLY; do
         [ -f "$USB/CPLSET/$N" ] || continue
         inst "$USB/CPLSET/$N" "$CDIR/$N" 644 && echo "SWITCH_SET $N"
-    done
-    for N in $CPL_ONCE; do
-        U="$USB/CPLSET/${N%.*}.used"
-        if [ -f "$USB/CPLSET/$N" ]; then
-            if inst "$USB/CPLSET/$N" "$CDIR/$N" 644; then
-                mv -f "$USB/CPLSET/$N" "$U" && echo "SWITCH_SET_ONCE $N (now ${U##*/} on the stick)"
-            else
-                echo "SWITCH_FAILED $N"
-            fi
-        elif [ -f "$U" ]; then
-            # This stick armed it: the run after the reboot, or plugged again for the logs. Neither arms it again
-            # nor takes back one not used yet.
-            echo "SWITCH_ONCE_USED $N"
-        elif [ -f "$CDIR/$N" ]; then
-            rm -f "$CDIR/$N" && echo "SWITCH_REMOVED $N (not on stick)"
-        fi
     done
     for N in $CPL_SWITCHES; do
         case "$N" in */* | .* | -*)
@@ -53,7 +32,6 @@ cpl_switches() {
             continue
             ;;
         esac
-        case " $CPL_ONCE " in *" $N "*) continue ;; esac
         if [ -f "$USB/CPLSET/$N" ]; then
             inst "$USB/CPLSET/$N" "$CDIR/$N" 644 || echo "SWITCH_FAILED $N"
             echo "SWITCH_SET $N"
@@ -146,7 +124,12 @@ cpl_install() {
         return 0
     }
 
-    cpl_logs
+    prog "5 SAVING LOGS"
+    if [ -n "$CPL_SKIP_LOGS" ]; then
+        echo "LOGS_SKIPPED (the install menu copied them)"
+    else
+        cpl_logs
+    fi
 
     # One level at a time: the CIC's mkdir -p walks up to /mnt, which fails there.
     for D in "$CDIR" "$CDIR/mfi" "$CDIR/icons" "$CDIR/fw"; do
@@ -155,7 +138,9 @@ cpl_install() {
             return 1
         }
     done
+    prog "15 PATCHING DSP"
     cpl_dsp || return 1
+    prog "50 COPYING FILES"
     inst "$CPAY/libcicplay.so" "$CDIR/libcicplay.so" 644 || return 1
     inst "$CPAY/auxsrc" "$CDIR/auxsrc" 755 || return 1
     # The MFi identity, from the stick's MFI/: certificate.p7b and identity.pk8 (the key, PKCS#8 DER).
@@ -173,8 +158,10 @@ cpl_install() {
             inst "$F" "$CDIR/fw/${F##*/}" 644 || return 1
         done
     fi
+    prog "70 SETTINGS"
     cpl_icons
     cpl_switches
+    prog "80 INSTALLING PLUGIN"
     CCHG=0
     for S in so xml manifest; do "$V" verify "$CTARGET/CPPlugin.$S" "$CPAY/CPPlugin.$S" || CCHG=1; done
     if [ "$CCHG" = 1 ]; then
@@ -322,7 +309,7 @@ cpl_info() {
         echo "== pidin"
         pidin -f nab
         echo "== ifconfig"
-        ifconfig -a
+        ifconfig -a | sed 's/address: .*/address: -/'
         echo "== /proc/boot"
         ls -l /proc/boot
         for D in /lib/dll /usr/lib/dll /mnt/EFS_RO/lib/dll /mnt/EFS_RO/usr/lib/dll; do
@@ -335,10 +322,16 @@ cpl_info() {
         ls -lR "$PLUG"
         echo "== hbdebug"
         ls -l /mnt/hbdebug /mnt/hbdebug/aap /mnt/hbdebug/cpl
+        echo "== eeprom"
+        ls -l /dev/eeprom/Coding /dev/eeprom/Coding/Cod_Master /dev/eeprom/Coding/Cod_Backup /dev/eeprom/Logistic_L6
     } >"$I" 2>&1
     echo "CICINFO_WRITTEN"
 }
 
-cpl_install || echo "CPL_INSTALL_STOPPED (what was installed before the error stays; CarPlay may not work)"
+cpl_install || {
+    echo "CPL_INSTALL_STOPPED (what was installed before the error stays; CarPlay may not work)"
+    CPL_FAILED=1
+}
+prog "95 READING CIC INFO"
 cpl_info
 flush

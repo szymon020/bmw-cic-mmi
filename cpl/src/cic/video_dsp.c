@@ -17,13 +17,11 @@
  *     with a reader attached asks for a key frame too (at most once a second);
  *     libcicaa does not, it waits for the reader's request. */
 #include <errno.h>
-#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
-#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -32,7 +30,6 @@
 #include "dsp_h264.h"
 #include "dsp_hooks.h"
 #include "dsp_ring.h"
-#include "file_writer.h"
 #include "l1_layer.h"
 #include "video.h"
 #include "rgb_mailbox.h"
@@ -41,15 +38,6 @@
 
 #ifndef VIDEO_DSP_RING_NAME          /* the host test maps its own */
 #define VIDEO_DSP_RING_NAME DSP_VRING_NAME
-#endif
-#ifndef VIDEO_DSP_LOGS_ON
-#define VIDEO_DSP_LOGS_ON CPL_LOGS_ON
-#endif
-#ifndef VIDEO_DSP_DUMP_ON
-#define VIDEO_DSP_DUMP_ON CPL_DUMP_ON
-#endif
-#ifndef VIDEO_DSP_DUMP_PATH
-#define VIDEO_DSP_DUMP_PATH DUMP_PATH
 #endif
 
 /* cicaalive's want_idr is shared memory with no wake-up, so it is polled
@@ -104,91 +92,12 @@ struct video {
     struct {
         uint64_t start_us;
         unsigned frames, written, dropped;
-        unsigned long long conv_sum, dump_sum, put_sum;
-        unsigned conv_max, dump_max, put_max;
+        unsigned long long conv_sum, put_sum;
+        unsigned conv_max, put_max;
         uint32_t backlog_max;      /* bytes in the ring not yet read by cicaalive, before a put */
     } t;
     volatile unsigned long idr_asks;   /* poller: cicaalive's want_idr served */
-
-    /* Optional Annex B stream capture (when CPL_LOGS_ON and CPL_DUMP_ON exist)
-     * for offline decoder analysis. */
-    struct cp_fw *dump;
-    int dump_ended;                /* limit, no room or a failed write: nothing more goes in */
-    unsigned long dump_bytes;
 };
-
-#define DUMP_PATH CPL_LOGDIR "/carplay.h264"
-#define DUMP_MAX (8ul << 20)           /* per session, about 4 minutes of CarPlay UI */
-#define DUMP_BUF (1u << 20)            /* buffers ~3 s of high-bitrate video while waiting for disk writes */
-#define WRITER_PRIO 10                 /* the writer threads: below the receive threads (11) */
-
-static void dump_stop(struct video *v)
-{
-    cp_fw_close(v->dump);              /* waits for what is buffered: the disk, at the limit only */
-    v->dump = NULL;
-}
-
-/* Hand bytes to the dump's writer thread (file_writer.h) so the screen thread never waits on disk I/O.
- * At the limit, or without room, the dump ends rather than recording a stream with holes. */
-static void dump_writev(struct video *v, const struct iovec *iov, int k, size_t total)
-{
-    if (!v->dump || v->dump_ended)
-        return;
-    if (v->dump_bytes + total > DUMP_MAX) {
-        LOGI(TAG, "stream dump stopped at %lu bytes (limit)", v->dump_bytes);
-        v->dump_ended = 1;             /* closed by video_close */
-        return;
-    }
-    if (cp_fw_put(v->dump, iov, k)) {
-        struct cp_fw_stats s;
-        cp_fw_get_stats(v->dump, &s, 0);
-        LOGW(TAG, "stream dump stopped at %lu bytes: %s (errno %d, longest write %u ms)", v->dump_bytes,
-             s.err ? "write failed" : "the disk is too slow", s.err, s.write_max_us / 1000);
-        v->dump_ended = 1;
-        return;
-    }
-    v->dump_bytes += total;
-}
-
-static void dump_nal(struct video *v, const uint8_t *nal, size_t n)
-{
-    static const uint8_t start[4] = {0, 0, 0, 1};
-    struct iovec iov[2];
-    iov[0].iov_base = (void *)start;
-    iov[0].iov_len = 4;
-    iov[1].iov_base = (void *)nal;
-    iov[1].iov_len = n;
-    dump_writev(v, iov, 2, 4 + n);
-}
-
-/* buf: 4-byte big-endian length-prefixed NAL units (dsp_au_to_length4), as
- * Annex B in pieces of 16 NAL units, each whole or not at all. */
-static void dump_length4(struct video *v, const uint8_t *buf, size_t len)
-{
-    static const uint8_t start[4] = {0, 0, 0, 1};
-    struct iovec iov[32];
-    size_t at = 0, total = 0;
-    int k = 0;
-    while (v->dump && !v->dump_ended && at + 4 <= len) {
-        size_t n = (size_t)buf[at] << 24 | (size_t)buf[at + 1] << 16 | (size_t)buf[at + 2] << 8 |
-                   buf[at + 3];
-        if (n > len - at - 4)
-            break;
-        iov[k].iov_base = (void *)start;
-        iov[k++].iov_len = 4;
-        iov[k].iov_base = (void *)(buf + at + 4);
-        iov[k++].iov_len = n;
-        total += 4 + n;
-        at += 4 + n;
-        if (k == 32 || at + 4 > len) {
-            dump_writev(v, iov, k, total);
-            k = 0;
-            total = 0;
-        }
-    }
-    if (k)
-        dump_writev(v, iov, k, total);
-}
 
 /* ---------------- DSP clock block offer ----------------
  * The ring header's pad[0..2]: pad[1] is the mailbox's physical address, pad[2] is the
@@ -210,7 +119,7 @@ static void clock_offer(dsp_vring_hdr *r)
              (unsigned)session);
     } else if (pad[0]) {
         pad[0] = 0;
-        LOGI(TAG, "DSP clock block offer withdrawn (no RGB route, no session or " CPL_CLKBLK_OFF ")");
+        LOGI(TAG, "DSP clock block offer withdrawn (no RGB route or no session)");
     }
 }
 
@@ -328,21 +237,6 @@ struct video *video_open(struct display *display, const char *dump_path)
         return NULL;
     pthread_mutex_init(&v->lock, NULL);
     (void)dump_path;
-    if (access(VIDEO_DSP_LOGS_ON, F_OK) == 0) {
-        if (access(VIDEO_DSP_DUMP_ON, F_OK) == 0) {
-            int fd = open(VIDEO_DSP_DUMP_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            v->dump = fd >= 0 ? cp_fw_open(fd, DUMP_BUF, WRITER_PRIO) : NULL;
-            if (!v->dump) {
-                LOGW(TAG, "stream dump %s: errno %d", VIDEO_DSP_DUMP_PATH, errno);
-                if (fd >= 0)
-                    close(fd);
-            } else {
-                LOGI(TAG, "stream dump to %s (Annex B, up to %lu bytes)", VIDEO_DSP_DUMP_PATH, DUMP_MAX);
-            }
-        } else {
-            LOGI(TAG, "stream dump off (create " CPL_DUMP_ON " to capture " DUMP_PATH ")");
-        }
-    }
     v->ring = dsp_vring_map(VIDEO_DSP_RING_NAME);
     if (!v->ring) {
         LOGE(TAG, "%s could not be mapped (errno %d): the picture is dropped", VIDEO_DSP_RING_NAME,
@@ -426,8 +320,6 @@ static int store_params(struct video *v, const uint8_t *sps, size_t nsps, const 
         memcpy(v->pps, pps, npps);
     v->nsps = nsps;
     v->npps = npps;
-    dump_nal(v, sps, nsps);
-    dump_nal(v, pps, npps);
     /* The phone repeats its codec configuration unchanged before every
      * requested IDR (SPS PPS SPS PPS IDR after forceKeyFrame). Incrementing
      * cfg_gen would make cicaalive re-send the DSP stream header and skip
@@ -502,11 +394,10 @@ static void timing_log(struct video *v, uint64_t now)
 {
     unsigned n = v->t.frames ? v->t.frames : 1;
     LOGI(TAG, "timing ring %.1f s: %u frames, %u to the ring, %u dropped | AU->ring format "
-              "%.2f/%.2f ms, dump %.2f/%.2f ms, ring put %.2f/%.2f ms (avg/max) | ring backlog max "
+              "%.2f/%.2f ms, ring put %.2f/%.2f ms (avg/max) | ring backlog max "
               "%u KB | cicaalive's IDR requests so far %lu, phone's repeated avcC %lu",
          (double)(now - v->t.start_us) / 1e6, v->t.frames, v->t.written, v->t.dropped,
          (double)v->t.conv_sum / n / 1000.0, v->t.conv_max / 1000.0,
-         (double)v->t.dump_sum / n / 1000.0, v->t.dump_max / 1000.0,
          (double)v->t.put_sum / n / 1000.0, v->t.put_max / 1000.0,
          (unsigned)(v->t.backlog_max / 1024), v->idr_asks, v->same_cfg);
     memset(&v->t, 0, sizeof(v->t));
@@ -637,18 +528,6 @@ static void video_frame_submit(struct video *v, const uint8_t *data, size_t len,
         return;
     }
     pthread_mutex_unlock(&v->lock);
-    if (v->dump && !v->dump_ended) {
-        if (timing)
-            mark = dsp_now_us();
-        /* every coded picture, also those dropped below; the phone's NAL units only (no SEI) */
-        dump_length4(v, src, src_len);
-        if (timing) {
-            d = us_since(&mark);
-            v->t.dump_sum += d;
-            if (d > v->t.dump_max)
-                v->t.dump_max = d;
-        }
-    }
     v->ring->frames_in++;
     if (src_len > v->max_frame)
         v->max_frame = (uint32_t)src_len;
@@ -764,10 +643,6 @@ void video_close(struct video *v)
          v->frames, v->bytes, v->written, v->dropped, v->malformed,
          (unsigned)v->max_frame, (unsigned)v->max_nal, DSP_VDD_NAL_WARN, v->nal_warn,
          DSP_VDD_NAL_MAX, v->nal_over, v->sei_sent, (unsigned)cpr_sent(NULL));
-    if (v->dump) {
-        dump_stop(v);
-        LOGI(TAG, "stream dump: %lu bytes in %s", v->dump_bytes, DUMP_PATH);
-    }
     pthread_mutex_destroy(&v->lock);
     free(v->buf);
     free(v);

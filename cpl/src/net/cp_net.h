@@ -33,32 +33,14 @@ const char *cp_net_mac(const struct cp_net *n);
  * Call before ncm->free. */
 void cp_net_stop(struct cp_net *n);
 
-/* How TCP data is acknowledged; set before the phone connects.
- * CP_NET_ACK_TRANSFER (default): once lwIP has handled all frames of one bulk IN transfer (in the NCM
- *   reader, under the core lock), one ACK for everything not yet acknowledged, instead of lwIP's fast timer; and
- *   within the transfer an ACK for every cp_net_ack_every-th data segment. No segment waits for the timer.
- * CP_NET_ACK_EACH: every segment with data at once (the LWIP_HOOK_TCP_INPACKET_PCB in lwipopts.h), which
- *   generates a bulk OUT per segment during active video.
- * CP_NET_ACK_LWIP: lwIP's own rule, the rest from its fast timer, up to TCP_TMR_INTERVAL (250 ms) later. */
-enum { CP_NET_ACK_LWIP = 0, CP_NET_ACK_EACH = 1, CP_NET_ACK_TRANSFER = 2 };
-extern int cp_net_quick_ack;
-/* With CP_NET_ACK_TRANSFER: 0 (default): no ACK within a transfer, only the one at its end.
- * N >= 1: also an ACK at every Nth data segment of a transfer (2 = every second segment, 1 = every segment).
- * Duplicate ACKs (a segment out of order), a FIN's ACK and window updates are not held. Set before the phone
- * connects (the stick's ackevery.txt). */
-extern int cp_net_ack_every;
-/* lwipopts.h's LWIP_HOOK_TCP_INPACKET_PCB, for a segment with data on an ESTABLISHED pcb, before lwIP handles it:
- * sets or clears TF_ACK_DELAY so that lwIP's tcp_ack() sends or only marks the ACK (cp_net_quick_ack). With
- * CP_NET_ACK_TRANSFER only for frames the NCM reader hands in (its flush follows); segments from any other netif
- * keep lwIP's own rule. */
+/* How TCP data is acknowledged: once lwIP has handled all frames of one bulk IN transfer (in the NCM reader, under
+ * the core lock), one ACK for everything not yet acknowledged, instead of lwIP's fast timer; no ACK within the
+ * transfer. No segment waits for the timer. Duplicate ACKs (a segment out of order), a FIN's ACK and window updates
+ * are not held.
+ * lwipopts.h's LWIP_HOOK_TCP_INPACKET_PCB, for a segment with data on an ESTABLISHED pcb, before lwIP handles it:
+ * clears TF_ACK_DELAY so that lwIP's tcp_ack() only marks the ACK, for frames the NCM reader hands in (its flush
+ * follows); segments from any other netif keep lwIP's own rule. */
 struct tcp_pcb;
 void cp_net_ack_hook(struct tcp_pcb *pcb);
-
-/* 1 (default): a frame lwIP sends is copied into a queue and a thread of its own does the bulk OUT, without the
- * core lock. 0: the bulk OUT runs synchronously in lwIP's linkoutput with the core lock held (blocking received
- * frames and socket calls for the duration of each USB transfer). Read by cp_net_start. */
-extern int cp_net_tx_thread;
-/* Only with the thread: up to this many waiting frames go out in one NTB. 1 (default): one frame each, as ever. */
-extern int cp_net_tx_batch;
 
 #endif

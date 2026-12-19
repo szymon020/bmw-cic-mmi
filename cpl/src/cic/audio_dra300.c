@@ -16,12 +16,13 @@
 #include "cpl_paths.h"
 #include "dsp_hooks.h"
 #include "audio_dra300.h"
+#include "dra300_aac.h"
 
 #define TAG "audio-dra300"
 
 #define FIFO_FRAMES 65536u            /* 1.37 s of 48 kHz stereo; a power of two */
 #define CEIL_RATE 48015               /* frames/s: never faster than the CIC clock + 312 ppm */
-#define CEIL_BURST 4800               /* frames of credit (100 ms, push mode) */
+#define CEIL_BURST 4800               /* frames of credit at least (100 ms) */
 #define PULL_CEIL_BURST_MUL 4u        /* pull startup credit: 4 bursts + 1 pack (16 packs: 682.5 ms), covers the DSP's ~83 ms ring + its 2 pull buffers + 1 burst headroom */
 #define TRIM_SETTLE_US 400000u        /* post-burst/underrun settle window: one clean cut if a burst tail strands the queue */
 #define WRITE_WAIT_MS 250             /* one dra300_pcm_write at most */
@@ -42,7 +43,7 @@
 #define RETRY_MAX_MS 30000
 #define STOP_PLAY_MS 300              /* dra_out_stop: at most this much of the FIFO is still played */
 #define CLOSE_PLAY_OUT_MS 500         /* end of stream wait in dra300_pcm_close */
-#define WRITER_PRIO 13                /* cicaalive's main loop runs at 13 (rtprio.txt) */
+#define WRITER_PRIO 13                /* cicaalive's main loop runs at 13 (CPL_RTPRIO) */
 #define QUIET_PEAK 64                 /* media peaking under this (of 32767, about -54 dBFS) counts as silent */
 #define QUIET_LOG_MS 400              /* quiet media this long is logged, and its end: tells a silence in the
                                        * phone's music apart from one the car makes (prompts, connections) */
@@ -61,7 +62,7 @@ static void *be_open(const struct dra_out_cfg *cfg)
 {
     struct dra300_pcm_cfg pc;
     dra300_pcm_cfg_default(&pc);       /* 48000 Hz, 2 ch, 16 bit: the only format sent */
-    pc.push = cfg->push;
+    pc.push = 0;                       /* pull: what mmipc_writer does for WAVE; the DSP's own clock */
     pc.reply_ms = cfg->reply_ms;
     pc.pull_packs = cfg->pull_packs;
     return dra300_pcm_open(&pc);
@@ -73,7 +74,23 @@ static long be_write(void *h, const int16_t *pcm, size_t frames, int timeout_ms)
 static int be_flush(void *h) { return dra300_pcm_flush(h); }
 static int be_query(void *h, int wait_ms, struct dra300_pcm_stats *st) { return dra300_pcm_query(h, wait_ms, st); }
 static void be_close(void *h, int play_out_ms) { dra300_pcm_close(h, play_out_ms); }
-static const struct dra_backend k_dra300_be = {"dra300_pcm", be_open, be_write, be_flush, be_query, be_close};
+static void *be_open_aac(const struct dra_out_cfg *cfg, int rate)
+{
+    struct dra300_pcm_cfg pc;
+    dra300_pcm_cfg_default(&pc);
+    pc.aac = 1;
+    pc.rate = rate;
+    pc.push = 0;
+    pc.reply_ms = cfg->reply_ms;
+    pc.pull_packs = (int)DRA_AAC_BURST;
+    return dra300_pcm_open(&pc);
+}
+static int be_write_unit(void *h, const uint8_t *au, size_t len, int timeout_ms, int pad, uint32_t *pad_bytes)
+{
+    return dra300_pcm_write_unit(h, au, len, timeout_ms, pad, pad_bytes);
+}
+static const struct dra_backend k_dra300_be = {"dra300_pcm", be_open, be_write, be_flush, be_query, be_close,
+                                               be_open_aac, be_write_unit};
 static const struct dra_backend *g_dra_be = &k_dra300_be;   /* the host test may set its fake */
 
 /* What CPPlugin sees (cicplay_audio_state), and decoder 3 being open in this process: g_dra_glock. */
@@ -94,7 +111,6 @@ void dra_out_cfg_default(struct dra_out_cfg *c)
 {
     if (!c)
         return;
-    c->push = 0;                       /* pull: what mmipc_writer does for WAVE; the DSP's own clock */
     c->target_ms = CPL_DRA300_MS;
     c->pull_packs = CPL_DRA300_PACKS;
     c->over_ms = 100;
@@ -126,9 +142,9 @@ struct dra_out {
     uint32_t rs_phase;               /* position between two FIFO frames, 0.32 */
     int32_t rs_err;                  /* smoothed distance from the target, frames << 8 */
     uint32_t target, over, band;     /* frames */
-    int64_t ceil_burst;              /* frames x 1e6: CEIL_BURST (push) or 4 bursts + 1 pack (pull) */
-    uint32_t burst;                  /* frames the writer hands over at once when a buffer comes back: one pack
-                                      * (push), pull_packs packs (pull); the FIFO level swings by that much */
+    int64_t ceil_burst;              /* frames x 1e6: 4 bursts + 1 pack, at least CEIL_BURST */
+    uint32_t burst;                  /* frames the writer hands over at once when a buffer comes back: pull_packs
+                                      * packs; the FIFO level swings by that much */
     uint64_t last_media_us;
 
     /* ceiling (token bucket, frames x 1e6) */
@@ -155,6 +171,12 @@ struct dra_out {
     int query_misses;
     int stall_logged;
     uint64_t stall_us;
+    /* AAC-LC units for the DSP's decoder */
+    struct dra_aac *aac;
+    int units;                       /* what the media is now: 1 units (aac), 0 frames (the FIFO) */
+    unsigned long codec_gen;         /* counts each change of units or of their rate */
+    unsigned long open_gen;          /* codec_gen of the open session */
+    unsigned long aac_bad;
     uint64_t quiet_frames;           /* media frames in a row under QUIET_PEAK (underrun silence not counted) */
     int quiet_logged;
 };
@@ -218,6 +240,67 @@ static void wake(struct dra_out *d)
     }
 }
 
+/* d->lock held: the media is now access units (units 1, at rate) or frames. A change drops what is queued; the writer
+ * sees it and opens decoder 3 again for it. */
+static void media_codec(struct dra_out *d, int units, int rate)
+{
+    if (d->units == units && (!units || d->aac->rate == rate))
+        return;
+    d->units = units;
+    d->codec_gen++;
+    d->f_r = d->f_w;
+    d->primed = 0;
+    d->reprime_from_underrun = 0;
+    d->trim_settle_at = 0;
+    if (units)
+        dra_aac_set_rate(d->aac, rate);
+    else
+        dra_aac_clear(d->aac);
+}
+
+int dra_out_takes_aac(const struct dra_out *d, int rate) { return d && dra300_aac_format_ok(rate, 2); }
+
+/* d->lock held. What the unit queue did since the counts (trims, overflows, underruns) were taken, logged as the PCM's
+ * events are. A dry queue is also the end of the media when the phone pauses: not a warning. */
+static void aac_events(struct dra_out *d, unsigned long trims, unsigned long overflows, unsigned long underruns)
+{
+    const struct dra_aac *q = d->aac;
+    if (q->overflows != overflows && (q->overflows == 1 || q->overflows % 100 == 0))
+        LOGW(TAG, "[audio-dra300.aac_overflow] unit queue full: the oldest unit dropped (%lu times; the writer is not "
+                  "taking them)", q->overflows);
+    if (q->trims != trims && (q->trims <= 5 || q->trims % 50 == 0))
+        LOGW(TAG, "[audio-dra300.aac_late_burst] units queued over the target %lu ms: the oldest dropped (trim %lu)",
+             (unsigned long)(q->target_us / 1000u), q->trims);
+    if (q->underruns != underruns && (q->underruns == 1 || q->underruns % 50 == 0))
+        LOGI(TAG, "unit queue dry (the phone paused, or its units are late): silence until %lu ms are queued again "
+                  "(underrun %lu)",
+             (unsigned long)(q->target_us / 1000u), q->underruns);
+}
+
+void dra_out_push_aac(struct dra_out *d, int rate, const uint8_t *au, size_t len)
+{
+    size_t n;
+    unsigned long trims, overflows;
+    if (!dra_out_takes_aac(d, rate))
+        return;
+    n = dra_aac_unit_check(au, len);
+    pthread_mutex_lock(&d->lock);
+    trims = d->aac->trims;
+    overflows = d->aac->overflows;
+    if (au && !n) {
+        d->aac_bad++;
+        if (d->aac_bad == 1 || d->aac_bad % 100 == 0)
+            LOGW(TAG, "[audio-dra300.aac_unit] unit of %lu bytes starting %02x is no whole AAC-LC stereo unit: a silent "
+                      "one goes out (%lu so far)", (unsigned long)len, len ? au[0] : 0, d->aac_bad);
+    }
+    media_codec(d, 1, rate);
+    d->last_media_us = g_dra_now();
+    dra_aac_put(d->aac, n ? au : NULL, n, d->last_media_us);
+    aac_events(d, trims, overflows, d->aac->underruns);
+    wake(d);
+    pthread_mutex_unlock(&d->lock);
+}
+
 void dra_out_push_be(struct dra_out *d, const uint8_t *be, size_t frames, int channels)
 {
     size_t i;
@@ -226,6 +309,7 @@ void dra_out_push_be(struct dra_out *d, const uint8_t *be, size_t frames, int ch
     pthread_mutex_lock(&d->lock);
     if (frames > FIFO_FRAMES)
         frames = FIFO_FRAMES;           /* (the caller's packets are far smaller) */
+    media_codec(d, 0, 0);
     fifo_room(d, (uint32_t)frames);
     for (i = 0; i < frames; i++) {
         const uint8_t *l = be + (size_t)channels * 2 * i, *r = channels == 2 ? l + 2 : l;
@@ -250,6 +334,7 @@ void dra_out_push_lr(struct dra_out *d, const int16_t *l, const int16_t *r, size
     pthread_mutex_lock(&d->lock);
     if (frames > FIFO_FRAMES)
         frames = FIFO_FRAMES;
+    media_codec(d, 0, 0);
     fifo_room(d, (uint32_t)frames);
     for (i = 0; i < frames; i++) {
         int16_t *o = d->fifo + 2 * ((d->f_w + (uint32_t)i) & (FIFO_FRAMES - 1));
@@ -272,6 +357,10 @@ void dra_out_restart(struct dra_out *d, const char *why)
         return;
     pthread_mutex_lock(&d->lock);
     level = d->f_w - d->f_r;
+    if (d->units) {
+        level = (uint32_t)((uint64_t)dra_aac_level_us(d->aac) * DRA_RATE / 1000000u);
+        dra_aac_clear(d->aac);
+    }
     d->f_r = d->f_w;
     d->primed = 0;
     d->reprime_from_underrun = 0;
@@ -492,7 +581,7 @@ static void dra_fill(struct dra_out *d, int16_t *out, uint64_t now)
 
 /* ---------------- writer thread ---------------- */
 
-/* d->lock held: microseconds until the next pack (push) or burst (pull, once clamped) may go (0: now). */
+/* d->lock held: microseconds until the next pack or (once clamped) burst may go (0: now). */
 static uint64_t ceiling_wait(struct dra_out *d, uint64_t now)
 {
     int64_t pack = (int64_t)DRA_PACK_FRAMES * 1000000;
@@ -510,12 +599,9 @@ static uint64_t ceiling_wait(struct dra_out *d, uint64_t now)
     }
     if (d->tok >= pack)
         return 0;
-    if (!d->cfg.push) {
-        d->ceil_refill = 1;
-        need = (int64_t)d->burst * 1000000;
-        return (uint64_t)((need - d->tok) / CEIL_RATE) + 1;
-    }
-    return (uint64_t)((pack - d->tok) / CEIL_RATE) + 1;
+    d->ceil_refill = 1;
+    need = (int64_t)d->burst * 1000000;
+    return (uint64_t)((need - d->tok) / CEIL_RATE) + 1;
 }
 
 /* d->lock held: waits at most us for a wake (the host test replaces it to run its own clock). */
@@ -626,11 +712,97 @@ static void open_failed(struct dra_out *d, uint64_t now, uint64_t *retry_at, con
          d->fails_row >= OPEN_FAILS ? " (with the next packet); there is no other sound path, the picture goes on" : "");
 }
 
+/* ---------------- access units to the DSP's decoder (d->lock held) ---------------- */
+
+/* d->lock held, let go meanwhile. NULL, or why the session is lost. */
+static const char *aac_query(struct dra_out *d)
+{
+    struct dra300_pcm_stats st;
+    void *h = d->h;
+    int q;
+    memset(&st, 0, sizeof(st));
+    pthread_mutex_unlock(&d->lock);
+    q = d->be->query(h, QUERY_MS, &st);
+    pthread_mutex_lock(&d->lock);
+    if (q != DRA300_OK) {
+        d->aac->query_at = g_dra_now();
+        return ++d->query_misses >= QUERY_MISSES ? "its time info stays unanswered" : NULL;
+    }
+    d->query_misses = 0;
+    switch (dra_aac_time_info(d->aac, &st, g_dra_now())) {
+    case DRA_AAC_STALLED:
+        return "it has units and consumes none";
+    case DRA_AAC_DROPPED:
+        if (d->aac->dsp_drops <= 5 || d->aac->dsp_drops % 50 == 0)
+            LOGW(TAG, "[audio-dra300.aac_dsp_dropped] the DSP's decoder dropped its input (%lu times): a gap of up to %u "
+                      "ms in the music; level %u, consumed %u",
+                 d->aac->dsp_drops, DRA_AAC_AHEAD_UNITS * d->aac->unit_us / 1000u, (unsigned)st.dsp_level,
+                 (unsigned)st.dsp_consumed);
+        break;
+    case DRA_AAC_OK:
+        break;
+    }
+    if (d->fails_row && d->aac->consuming) {
+        LOGI(TAG, "the DSP decodes units again after %lu failures in a row", d->fails_row);
+        d->fails_row = 0;
+        set_state(CPL_AUDIO_DRA300);
+    }
+    return NULL;
+}
+
+/* One unit, or the wait until one may go. unit, *pend: the one not taken yet. NULL, or why the session is lost. */
+static const char *aac_step(struct dra_out *d, uint8_t *unit, size_t *pend)
+{
+    const uint64_t now = g_dra_now();
+    void *h = d->h;
+    int r, wait_ms;
+    if (!*pend) {
+        const uint64_t w = dra_aac_wait(d->aac, now);
+        if (dra_aac_query_due(d->aac, now))
+            return aac_query(d);
+        if (w) {
+            g_dra_wait(d, w);
+            return NULL;
+        }
+        const unsigned long trims = d->aac->trims, underruns = d->aac->underruns;
+        *pend = dra_aac_next(d->aac, unit);
+        aac_events(d, trims, d->aac->overflows, underruns);
+    } else if (d->stall_us && now - d->aac->query_at >= DRA_AAC_QUERY_US) {
+        /* its input full, the unit waiting (a burst's too): still a time info every DRA_AAC_QUERY_US */
+        return aac_query(d);
+    }
+    {   /* a full input waited for no longer than to the next time info */
+        const uint64_t due = d->aac->query_at + DRA_AAC_QUERY_US;
+        const uint64_t left_ms = due > now ? (due - now + 999u) / 1000u : 1u;
+        wait_ms = left_ms < (uint64_t)WRITE_WAIT_MS ? (int)left_ms : WRITE_WAIT_MS;
+    }
+    {   /* a buffer that ends in silence completes the DSP's range: the music before it is not held back, and the
+         * silence keeps it fed (dra300_pcm.h DRA300_RANGE) */
+        const int pad = dra_aac_is_silence(unit, *pend);
+        uint32_t pad_bytes = 0;
+        pthread_mutex_unlock(&d->lock);
+        r = d->be->write_unit(h, unit, *pend, wait_ms, pad, &pad_bytes);
+        pthread_mutex_lock(&d->lock);
+        if (r > 0)
+            dra_aac_sent(d->aac, *pend, pad_bytes, g_dra_now());
+    }
+    if (r > 0) {
+        *pend = 0;
+        d->stall_us = 0;
+        return NULL;
+    }
+    if (r != DRA300_E_TIMEOUT)
+        return dra300_pcm_strerror(r);
+    d->stall_us += (uint64_t)wait_ms * 1000u;
+    return d->stall_us >= (uint64_t)STALL_MS * 1000u ? "it gives no buffer back" : NULL;
+}
+
 static void *writer_main(void *arg)
 {
     struct dra_out *d = arg;
     int16_t buf[2 * DRA_PACK_FRAMES];
-    size_t pend = 0, off = 0;
+    uint8_t unit[DRA300_AAC_UNIT_MAX];
+    size_t pend = 0, off = 0;            /* what is left of buf (frames) or unit (bytes) */
     uint64_t retry_at = 0;
 #ifdef __QNXNTO__
     {
@@ -650,8 +822,15 @@ static void *writer_main(void *arg)
     while (!d->stop) {
         uint64_t now = g_dra_now(), w;
         long r;
+        if (d->h && d->open_gen != d->codec_gen) {
+            session_close(d, 0, d->units ? "the media is AAC units now" : "the media is PCM now");
+            pend = 0;
+            d->want_open = 1;
+            continue;
+        }
         if (!d->h) {
             void *h;
+            int units, rate;
             if (!d->want_open) {
                 pthread_cond_wait(&d->cond, &d->lock);
                 continue;
@@ -660,8 +839,11 @@ static void *writer_main(void *arg)
                 g_dra_wait(d, retry_at - now);
                 continue;
             }
+            units = d->units;
+            rate = units ? d->aac->rate : DRA_RATE;
+            d->open_gen = d->codec_gen;
             pthread_mutex_unlock(&d->lock);
-            h = d->be->open(&d->cfg);
+            h = units ? d->be->open_aac(&d->cfg, rate) : d->be->open(&d->cfg);
             pthread_mutex_lock(&d->lock);
             now = g_dra_now();
             if (!h) {
@@ -673,8 +855,10 @@ static void *writer_main(void *arg)
             d->want_open = 0;
             d->flush_req = 0;          /* nothing of this session was sent yet */
             d->opens++;
-            d->fails_row = 0;
-            set_state(CPL_AUDIO_DRA300);
+            if (!units || !d->fails_row) {   /* units again after a failure: first it must consume some (aac_query) */
+                d->fails_row = 0;
+                set_state(CPL_AUDIO_DRA300);
+            }
             d->primed = 0;
             d->reprime_from_underrun = 0;
             d->trim_settle_at = 0;
@@ -687,8 +871,16 @@ static void *writer_main(void *arg)
             d->ret_t = 0;
             d->stall_us = 0;
             pend = 0;
-            LOGI(TAG, "decoder 3 open %lu (%s, %s mode): %lu ms queued, target %lu ms", d->opens, d->be->name,
-                 d->cfg.push ? "push" : "pull", frames_ms(d->f_w - d->f_r), frames_ms(d->target));
+            if (units) {
+                dra_aac_started(d->aac, now);
+                LOGI(TAG, "decoder 3 open %lu (%s): it decodes the phone's AAC-LC units itself, %d Hz; target %lu ms, up "
+                          "to %lu ms more in the DSP", d->opens, d->be->name, rate,
+                     (unsigned long)(d->aac->target_us / 1000u),
+                     (unsigned long)(DRA_AAC_AHEAD_UNITS * d->aac->unit_us / 1000u));
+                continue;
+            }
+            LOGI(TAG, "decoder 3 open %lu (%s, pull mode): %lu ms queued, target %lu ms", d->opens, d->be->name,
+                 frames_ms(d->f_w - d->f_r), frames_ms(d->target));
             continue;
         }
         if (d->flush_req) {
@@ -699,6 +891,37 @@ static void *writer_main(void *arg)
             pthread_mutex_unlock(&d->lock);
             d->be->flush(h);
             pthread_mutex_lock(&d->lock);
+            /* The DSP is empty again, as after an open, and what it dropped was paid for out of the credit: the
+             * credit is full again too. Without that a DSP faster than CEIL_RATE got one pull buffer at a time
+             * after a FLUSH and ran dry between them until its gaps had paid the credit back (seconds). */
+            d->tok = d->ceil_burst;
+            d->tok_at = g_dra_now();
+            if (d->units)
+                dra_aac_flushed(d->aac, d->tok_at);
+            continue;
+        }
+        if (d->units) {
+            const char *why;
+            if (!pend && !d->aac->primed && now - d->last_media_us >= (uint64_t)d->cfg.idle_stop_ms * 1000u) {
+                d->closes_idle++;
+                LOGI(TAG, "idle: no media for %d ms: decoder 3 closed until the next unit (idle stop %lu)",
+                     d->cfg.idle_stop_ms, d->closes_idle);
+                dra_aac_clear(d->aac);
+                session_close(d, CLOSE_PLAY_OUT_MS, "idle");
+                continue;
+            }
+            why = aac_step(d, unit, &pend);
+            now = g_dra_now();
+            if (why) {
+                d->reopen_broken++;
+                LOGE(TAG, "[audio-dra300.aac_failed] AAC-LC on the DSP, after %lu units: %s: session closed, opened again",
+                     d->aac->units, why);
+                pend = 0;
+                session_close(d, 0, "AAC-LC failed");
+                d->want_open = 1;
+                open_failed(d, now, &retry_at, "session_lost", "session lost (AAC-LC)");
+                continue;
+            }
             continue;
         }
         /* idle: nothing new for idle_stop_ms and nothing left to play (a rest below the target that never
@@ -798,7 +1021,25 @@ static void *writer_main(void *arg)
     }
     /* stop: the rest of the pending pack and at most STOP_PLAY_MS more of the FIFO (as it is: no
      * priming or drift), then mmipc_writer's end of stream */
-    if (d->h) {
+    if (d->h && d->units && d->open_gen == d->codec_gen) {
+        uint32_t left = STOP_PLAY_MS * 1000u / d->aac->unit_us;
+        if (!d->aac->primed)
+            left = 0;
+        while (pend || (left && d->aac->primed)) {
+            int r;
+            if (!pend) {
+                left--;
+                pend = dra_aac_next(d->aac, unit);
+            }
+            pthread_mutex_unlock(&d->lock);
+            r = d->be->write_unit(d->h, unit, pend, WRITE_WAIT_MS, 0, NULL);   /* the close plays out what is sent */
+            pthread_mutex_lock(&d->lock);
+            if (r <= 0)
+                break;
+            pend = 0;
+        }
+        session_close(d, CLOSE_PLAY_OUT_MS, "stop");
+    } else if (d->h) {
         uint32_t left = d->f_w - d->f_r;
         void *h = d->h;
         if (left > ms_frames(STOP_PLAY_MS))
@@ -842,7 +1083,7 @@ struct dra_out *dra_out_start(const struct dra_out_cfg *cfg)
     uint16_t one = 1;
     if (!cfg)
         return NULL;
-    if (!cfg->push && (cfg->pull_packs < 1 || cfg->pull_packs > DRA_PULL_PACKS_MAX)) {
+    if (cfg->pull_packs < 1 || cfg->pull_packs > DRA_PULL_PACKS_MAX) {
         LOGE(TAG, "[audio-dra300.bad_cfg] %d packs per pull buffer (1..%d): no DRA300 audio", cfg->pull_packs,
              DRA_PULL_PACKS_MAX);
         set_state(CPL_AUDIO_DRA300_FAILED);
@@ -873,13 +1114,21 @@ struct dra_out *dra_out_start(const struct dra_out_cfg *cfg)
     d->target = ms_frames(cfg->target_ms);
     d->over = ms_frames(cfg->over_ms);
     d->band = ms_frames(BAND_MS);
-    /* dra300_pcm: a 2 KB buffer holds one pack (push); a pull buffer goes at pull_packs packs */
-    d->burst = cfg->push ? DRA_PACK_FRAMES : (uint32_t)cfg->pull_packs * DRA_PACK_FRAMES;
+    /* dra300_pcm: a pull buffer goes at pull_packs packs */
+    d->burst = (uint32_t)cfg->pull_packs * DRA_PACK_FRAMES;
     {
-        uint32_t cb = cfg->push ? CEIL_BURST : PULL_CEIL_BURST_MUL * d->burst + DRA_PACK_FRAMES;
+        uint32_t cb = PULL_CEIL_BURST_MUL * d->burst + DRA_PACK_FRAMES;
         if (cb < CEIL_BURST)
             cb = CEIL_BURST;
         d->ceil_burst = (int64_t)cb * 1000000;
+    }
+    d->aac = dra_aac_new(cfg->target_ms, cfg->over_ms);
+    if (!d->aac) {
+        LOGE(TAG, "[audio-dra300.no_memory] AAC unit queue: no DRA300 audio");
+        free(d->fifo);
+        free(d);
+        set_state(CPL_AUDIO_DRA300_FAILED);
+        return NULL;
     }
     d->lvl_min_p = 0xffffffffu;
     d->want_open = 1;
@@ -896,16 +1145,17 @@ struct dra_out *dra_out_start(const struct dra_out_cfg *cfg)
         pthread_cond_destroy(&d->cond);
         pthread_mutex_destroy(&d->lock);
         free(d->rs);
+        dra_aac_free(d->aac);
         free(d->fifo);
         free(d);
         set_state(CPL_AUDIO_DRA300_FAILED);
         return NULL;
     }
-    LOGI(TAG, "DRA300 path: decoder 3, WAVE 48000 Hz 2 ch 16 bit, %s mode (%lu ms to the DSP at once, up to twice that "
+    LOGI(TAG, "DRA300 path: decoder 3, WAVE 48000 Hz 2 ch 16 bit, pull mode (%lu ms to the DSP at once, up to twice that "
               "with it); FIFO target "
               "%d ms (cut above +%lu ms), resampled to the DSP's clock%s, ceiling %d frames/s + %lu ms, idle "
               "stop %d ms",
-         cfg->push ? "push" : "pull", frames_ms(d->burst), cfg->target_ms, frames_ms(d->burst + d->over),
+         frames_ms(d->burst), cfg->target_ms, frames_ms(d->burst + d->over),
          d->rs ? "" : " (NOT: no memory for the table)", CEIL_RATE,
          frames_ms((uint64_t)(d->ceil_burst / 1000000)), cfg->idle_stop_ms);
     return d;
@@ -926,9 +1176,18 @@ void dra_out_stop(struct dra_out *d)
          d->opens, d->open_fails, d->reopen_broken, d->closes_idle, (unsigned long long)frames_ms(d->pushed),
          (unsigned long long)frames_ms(d->written), d->underruns, (unsigned long long)frames_ms(d->silence_frames),
          d->drops, d->inserts, d->trims, (unsigned long long)frames_ms(d->trim_frames), d->overflows, d->restarts);
+    if (d->aac->units)
+        LOGI(TAG, "AAC-LC on the DSP: %lu units from the phone (%lu lost, %lu not for the DSP), %llu bytes sent, %lu "
+                  "silent units, %lu underruns, steps quiet -%lu/+%lu forced -%lu/+%lu, %lu trims, %lu overflows, %lu "
+                  "ADTS look-alikes held back, the DSP dropped its input %lu times",
+             d->aac->units, d->aac->lost, d->aac_bad,
+             (unsigned long long)d->aac->bytes, d->aac->silent, d->aac->underruns, d->aac->quiet_drops,
+             d->aac->quiet_inserts, d->aac->forced_drops, d->aac->forced_inserts, d->aac->trims, d->aac->overflows,
+             d->aac->sync_guards, d->aac->dsp_drops);
     pthread_cond_destroy(&d->cond);
     pthread_mutex_destroy(&d->lock);
     free(d->rs);
+    dra_aac_free(d->aac);
     free(d->fifo);
     free(d);
 }
@@ -946,7 +1205,7 @@ int dra_out_probe(const struct dra_out_cfg *cfg)
         LOGI(TAG, "probe: decoder 3 is open in this process already: taken as working");
         return 0;
     }
-    LOGI(TAG, "probe: opening decoder 3 (%s mode) to see whether it works", cfg->push ? "push" : "pull");
+    LOGI(TAG, "probe: opening decoder 3 (pull mode) to see whether it works");
     h = g_dra_be->open(cfg);
     if (!h) {
         set_state(CPL_AUDIO_DRA300_FAILED);

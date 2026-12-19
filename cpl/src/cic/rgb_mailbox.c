@@ -281,7 +281,7 @@ int cpr_stream_on(void)
  * fields, enable 1 last, as for the RGB host block; the DSP clock block's magic, seq and session
  * echo are cleared first, so cicaalive never takes the last session's snapshot for this one (the DSP
  * publishes nothing for s before this stream's first SEI, which comes after this). */
-static void clock_control(uint32_t s, int on)
+static void clock_control(uint32_t s)
 {
     g_mb[CPC_H_ENABLE] = 0;
     g_mb[CPC_D_MAGIC] = 0;
@@ -294,37 +294,14 @@ static void clock_control(uint32_t s, int on)
     g_mb[CPC_H_RSV0] = 0;
     g_mb[CPC_H_RSV1] = 0;
     g_mb[CPC_H_RSV2] = 0;
-    g_mb[CPC_H_ENABLE] = on ? 1u : 0u;
-    g_clock_on = on;
-}
-
-/* CPL_DSPFLAGS_TXT: CPR_HF_* bits, else 0 (refused, logged); no file: 0 */
-static uint32_t read_dspflags(void)
-{
-    char buf[32], *end;
-    unsigned long v;
-    FILE *f = fopen(CPL_DSPFLAGS_TXT, "r");
-    size_t n;
-    if (!f)
-        return 0;
-    n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = 0;
-    v = strtoul(buf, &end, 0);
-    while (*end == ' ' || *end == '\n' || *end == '\r' || *end == '\t')
-        end++;
-    if (end == buf || *end || (v & ~(unsigned long)CPR_HF_ALL)) {
-        LOGW(TAG, "rgb.dspflags.refused: " CPL_DSPFLAGS_TXT " holds \"%.20s\", not a sum of flags 1, 2, 4, 8, 0x100, 0x200, 0x400: flags 0", buf);
-        return 0;
-    }
-    return (uint32_t)v;
+    g_mb[CPC_H_ENABLE] = 1u;
+    g_clock_on = 1;
 }
 
 uint32_t cpr_session_begin(void)
 {
     struct timespec t;
-    uint32_t s, flags = read_dspflags() | (access(CPL_EARLY_ON, F_OK) == 0 ? 0 : CPR_HF_NO_EARLY);
-    int clock_off = access(CPL_CLKBLK_OFF, F_OK) == 0;
+    uint32_t s;
     pthread_mutex_lock(&g_lock);
     if (!g_stream_on || !g_mb) {
         if (g_mb && g_clock_on)
@@ -363,18 +340,12 @@ uint32_t cpr_session_begin(void)
     g_sent = g_drop = g_drop_lo = 0;
     g_sent_on = 0;
     g_mb[CPR_H_SENT] = 0;
-    g_mb[CPR_H_FLAGS] = flags;
+    g_mb[CPR_H_FLAGS] = 0;
     g_mb[CPR_H_SESSION] = s;
-    clock_control(s, !clock_off);
+    clock_control(s);
     pthread_mutex_unlock(&g_lock);
-    LOGI(TAG, "stream session 0x%08X (mailbox bus 0x%08X); DSP clock block %s; DSP flags 0x%x (%s%s%s%s%s%s%s)", (unsigned)s,
-         (unsigned)g_phys, clock_off ? "off (" CPL_CLKBLK_OFF "): cicaalive keeps the clock from the debug lines"
-                   : "control on, period 20 ms", (unsigned)flags,
-         flags & CPR_HF_NO_QDMA ? "conversion through the cache" : "L2 strips + QDMA",
-         flags & CPR_HF_NO_YIELD ? ", no pool hand-over" : ", pool hand-over on",
-         flags & CPR_HF_YIELD_24 ? " after 24 ms" : "", flags & CPR_HF_L2_PART ? ", partial L2 copies" : "",
-         flags & CPR_HF_NO_EARLY ? "" : ", early rows",
-         flags & CPR_HF_NO_ROWS ? ", no row conversion" : "", flags & CPR_HF_SEGT ? ", PCI segment test" : "");
+    LOGI(TAG, "stream session 0x%08X (mailbox bus 0x%08X); DSP clock block control on, period %u ms",
+         (unsigned)s, (unsigned)g_phys, (unsigned)CPC_PERIOD_MS);
     return s;
 }
 

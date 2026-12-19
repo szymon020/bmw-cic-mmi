@@ -5,6 +5,12 @@
 #  2. CPL/install.sh: logs to the stick, CarPlay's files, its settings.
 #  3. Reboots the CIC only if something changed (so it never loops).
 # Its report goes to the stick only: CPLINSTALL.TXT.
+#
+# Run by the install-menu stick (com/instmenu) as a plain script, with two settings the CarPlay stick never sets:
+#   CPL_PROGRESS      a file: each step writes "<pct> <text>" (or "ERR <text>") to it for the menu's progress bar.
+#   CPL_DEFER_REBOOT  a file: when something changed, it is created and the CIC is not rebooted (the menu reboots
+#                     once, after the other plugin). Exit 86 when the install stopped on an error.
+#   CPL_SKIP_LOGS     set: the logs are not collected (the menu has done it).
 PATH=/bin:/usr/bin:/sbin:/usr/sbin:/opt/bin:/mnt/EFS_RO/opt/bin:/mnt/EFS_RO/bin:/proc/boot
 export PATH
 umask 022
@@ -22,18 +28,26 @@ flush() {
     /bin/sync 2>/dev/null
     sync 2>/dev/null
 }
+prog() {
+    [ -n "$CPL_PROGRESS" ] && echo "$*" >"$CPL_PROGRESS"
+    return 0
+}
+prog "2 STARTING"
 
 cp "$PAY/dspload" "$V" && chmod 755 "$V" || {
     echo NO_HELPER
+    prog "ERR CARPLAY: NO HELPER - SEE CPLINSTALL.TXT"
     flush
     exit 81
 }
 "$V" verify "$V" "$PAY/dspload" || {
     echo HELPER_BAD
+    prog "ERR CARPLAY: HELPER BAD - SEE CPLINSTALL.TXT"
     flush
     exit 81
 }
 CHANGED=0
+CPL_FAILED=0
 # inst SRC DST MODE: copy only if different, verify, atomic rename
 inst() {
     if "$V" verify "$2" "$1"; then
@@ -65,7 +79,17 @@ inst() {
 . "$PAY/install.sh"
 
 flush
-if [ "$CHANGED" = 1 ]; then
+if [ "$CPL_FAILED" = 1 ]; then
+    prog "ERR CARPLAY INSTALL STOPPED - SEE CPLINSTALL.TXT"
+elif [ "$CHANGED" = 1 ]; then
+    prog "100 CARPLAY INSTALLED"
+else
+    prog "100 CARPLAY UP TO DATE"
+fi
+if [ "$CHANGED" = 1 ] && [ -n "$CPL_DEFER_REBOOT" ]; then
+    echo "INSTALLED_REBOOT_DEFERRED (the install menu reboots)"
+    : >"$CPL_DEFER_REBOOT"
+elif [ "$CHANGED" = 1 ]; then
     echo "INSTALLED_REBOOTING"
     flush
     "$V" sysreboot
@@ -73,4 +97,5 @@ else
     echo "UP_TO_DATE_NO_REBOOT"
 fi
 flush
+[ "$CPL_FAILED" = 1 ] && exit 86
 exit 0

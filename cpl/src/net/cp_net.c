@@ -5,10 +5,10 @@
  * each NTB16 into Ethernet frames (ncm.c), in place in the platform's buffer,
  * copies each into a pool pbuf and hands them to lwIP itself, under the core
  * lock once per transfer (no tcpip mailbox, no thread switch per frame), then
- * sends one ACK for the transfer (CP_NET_ACK_TRANSFER, cp_net_ack_every). TX: lwIP's linkoutput copies the frame into a queue; the
- * writer thread puts it in an NTB16 (of its own, or with others waiting:
- * cp_net_tx_batch) and writes that in one bulk OUT transfer, without the core
- * lock. cp_net_tx_thread 0: linkoutput does all of that itself, under the lock.
+ * sends one ACK for the transfer. TX: lwIP's linkoutput copies the frame into a queue; the
+ * writer thread puts it in an NTB16 of its own and writes that in one bulk OUT
+ * transfer, without the core lock. If the writer thread cannot start, linkoutput
+ * does all of that itself, under the lock.
  *
  * Only lwIP headers here, no system socket headers: lwIP's sockets.h has its
  * own struct sockaddr.
@@ -55,11 +55,6 @@
  * batches of the same transfer. */
 #define RX_BATCH 32
 
-int cp_net_quick_ack = CP_NET_ACK_TRANSFER;
-int cp_net_ack_every = 0;
-int cp_net_tx_thread = 1;
-int cp_net_tx_batch = 1;
-
 /* A bulk IN read that returned data after waiting longer than this, while transfers were flowing (at least
  * ACTIVE_XFERS in the second before), gets a LOGW: the phone paused or io-usb held the transfer. */
 #define LONG_READ_US 150000u
@@ -98,7 +93,7 @@ struct cp_net {
     struct tx_slot *slots;          /* NULL: no writer thread */
     unsigned head, count;
     unsigned long tx_queued;        /* core lock: frames ever queued (the frame log) */
-    int tx_stop, batch;
+    int tx_stop;
     pthread_mutex_t txm;
     pthread_cond_t txc;
     pthread_t writer;
@@ -213,29 +208,22 @@ int cp_net_init(void)
 
 #define FRAME_LOG_MAX 40   /* frames logged each way per link */
 
-static void fmt_ip6(const uint8_t *a, char *out, size_t size)
-{
-    snprintf(out, size, "%x:%x:%x:%x:%x:%x:%x:%x", a[0] << 8 | a[1], a[2] << 8 | a[3],
-             a[4] << 8 | a[5], a[6] << 8 | a[7], a[8] << 8 | a[9], a[10] << 8 | a[11],
-             a[12] << 8 | a[13], a[14] << 8 | a[15]);
-}
-
-/* One line per frame for the first FRAME_LOG_MAX each way: MACs (and
- * whether the destination is ours), ethertype, and for IPv6 the protocol with
+/* One line per frame for the first FRAME_LOG_MAX each way: whether the
+ * destination is ours, ethertype, and for IPv6 the protocol with
  * the ICMPv6 type or the TCP/UDP ports and TCP flags, so initial link bring-up
  * traffic is visible in the log. */
 static void frame_log(struct cp_net *n, const char *dir, unsigned long count, const uint8_t *f, size_t len)
 {
-    char src[48], dst[48], what[64] = "";
+    char what[64] = "";
+    const char *to;
     unsigned type;
     if (count >= FRAME_LOG_MAX || len < 14)
         return;
     type = (unsigned)(f[12] << 8 | f[13]);
+    to = (f[0] & 1) ? "multicast" : memcmp(f, n->mac, 6) == 0 ? "us" : "NOT us";
     if (type == 0x86dd && len >= 54) {
         const uint8_t *ip = f + 14, *l4 = f + 54;
         unsigned nh = ip[6];
-        fmt_ip6(ip + 8, src, sizeof(src));
-        fmt_ip6(ip + 24, dst, sizeof(dst));
         if (nh == 58 && len >= 55)
             snprintf(what, sizeof(what), "ICMPv6 type %u", l4[0]);
         else if (nh == 6 && len >= 68)
@@ -245,15 +233,9 @@ static void frame_log(struct cp_net *n, const char *dir, unsigned long count, co
             snprintf(what, sizeof(what), "UDP %u -> %u", l4[0] << 8 | l4[1], l4[2] << 8 | l4[3]);
         else
             snprintf(what, sizeof(what), "next header %u", nh);
-        LOGI(TAG, "%s #%lu: %02x:%02x:%02x:%02x:%02x:%02x -> %02x:%02x:%02x:%02x:%02x:%02x%s, %u bytes, "
-                  "%s -> %s, %s", dir, count + 1, f[6], f[7], f[8], f[9], f[10], f[11], f[0], f[1], f[2],
-             f[3], f[4], f[5],
-             (f[0] & 1) ? " (multicast)" : memcmp(f, n->mac, 6) == 0 ? " (us)" : " (NOT us)",
-             (unsigned)len, src, dst, what);
+        LOGI(TAG, "%s #%lu: to %s, %u bytes, IPv6 %s", dir, count + 1, to, (unsigned)len, what);
     } else {
-        LOGI(TAG, "%s #%lu: %02x:%02x:%02x:%02x:%02x:%02x -> %02x:%02x:%02x:%02x:%02x:%02x, ethertype "
-                  "0x%04x, %u bytes", dir, count + 1, f[6], f[7], f[8], f[9], f[10], f[11], f[0], f[1],
-             f[2], f[3], f[4], f[5], type, (unsigned)len);
+        LOGI(TAG, "%s #%lu: to %s, ethertype 0x%04x, %u bytes", dir, count + 1, to, type, (unsigned)len);
     }
 }
 
@@ -277,7 +259,7 @@ static void count_ack(struct cp_net *n, const uint8_t *f, size_t len)
         n->acks[n->ack_origin]++;
 }
 
-/* Core lock held for the whole transfer (cp_net_tx_thread 0). */
+/* Core lock held for the whole transfer (no writer thread). */
 static err_t link_direct(struct cp_net *n, struct pbuf *p)
 {
     size_t at;
@@ -313,29 +295,18 @@ static err_t link_direct(struct cp_net *n, struct pbuf *p)
     return ERR_OK;
 }
 
-/* Without txm and the core lock: one transfer of the first k queued frames (k as many as may go together). */
-static int writer_send(struct cp_net *n, unsigned head, unsigned count, unsigned *done)
+/* Without txm and the core lock: one transfer of the first queued frame, in an NTB of its own. */
+static int writer_send(struct cp_net *n, unsigned head)
 {
-    const uint8_t *f[NCM_NTB_FRAMES_MAX];
-    size_t lens[NCM_NTB_FRAMES_MAX];
-    int k, total;
-    unsigned i, max = n->batch < 1 ? 1u : n->batch > NCM_NTB_FRAMES_MAX ? NCM_NTB_FRAMES_MAX : (unsigned)n->batch;
-    if (max > count)
-        max = count;
-    for (i = 0; i < max; i++) {
-        struct tx_slot *s = &n->slots[(head + i) % TX_SLOTS];
-        f[i] = s->f;
-        lens[i] = s->len;
-    }
-    /* how many fit one NTB, from the sizes alone; then one build */
-    k = ncm_ntb16_fit(&n->params, lens, (int)max, sizeof(n->tx));
-    *done = k ? (unsigned)k : 1;
-    total = k ? ncm_build_ntb16_multi(&n->params, n->sequence, f, lens, k, n->tx, sizeof(n->tx)) : -1;
+    const struct tx_slot *s = &n->slots[head % TX_SLOTS];
+    size_t at;
+    int total = ncm_build_ntb16(&n->params, n->sequence, s->len, n->tx, sizeof(n->tx), &at);
     if (total < 0) {
-        LOGW(TAG, "frame of %u bytes does not fit an NTB (out max %lu)", (unsigned)lens[0],
+        LOGW(TAG, "frame of %u bytes does not fit an NTB (out max %lu)", (unsigned)s->len,
              (unsigned long)n->params.out_max);
         return -1;
     }
+    memcpy(n->tx + at, s->f, s->len);
     n->sequence++;
     return n->ncm->write(n->ncm, n->tx, (size_t)total);
 }
@@ -345,7 +316,8 @@ static void *writer_main(void *arg)
     struct cp_net *n = arg;
     pthread_mutex_lock(&n->txm);
     for (;;) {
-        unsigned head, count, done, i, d;
+        unsigned head, d, w;
+        struct tx_slot *s;
         uint64_t t0, t1, cpu = 0;
         int rc, first = 0, sampled = 0;
         while (!n->count && !n->tx_stop) {
@@ -356,10 +328,9 @@ static void *writer_main(void *arg)
         if (!n->count)
             break;                  /* stopped, and everything is out */
         head = n->head;
-        count = n->count;
         pthread_mutex_unlock(&n->txm);
         t0 = now_us();
-        rc = writer_send(n, head, count, &done);
+        rc = writer_send(n, head);
         t1 = now_us();
         if (t1 - n->wcpu_at >= 100000u) {
             /* only the writer writes wcpu_at; wcpu_us is read by tx_timing under txm */
@@ -377,24 +348,22 @@ static void *writer_main(void *arg)
         n->txt.sum_us += d;
         if (d > n->txt.max_us)
             n->txt.max_us = d;
-        for (i = 0; i < done; i++) {
-            struct tx_slot *s = &n->slots[(head + i) % TX_SLOTS];
-            unsigned w = (unsigned)(t0 - s->queued_us);
-            n->txq.frames++;
-            n->txq.wait_us += w;
-            if (w > n->txq.wait_max_us)
-                n->txq.wait_max_us = w;
-            n->txt.bytes += s->len;
-        }
-        n->head = (head + done) % TX_SLOTS;
-        n->count -= done;
+        s = &n->slots[head % TX_SLOTS];
+        w = (unsigned)(t0 - s->queued_us);
+        n->txq.frames++;
+        n->txq.wait_us += w;
+        if (w > n->txq.wait_max_us)
+            n->txq.wait_max_us = w;
+        n->txt.bytes += s->len;
+        n->head = (head + 1) % TX_SLOTS;
+        n->count--;
         if (rc != 0) {
             first = !n->tx_failed;
-            n->tx_failed += done;
+            n->tx_failed++;
             if (n->tx_stop)
                 n->count = 0;       /* the phone is gone: each frame left would take its time-out */
         } else {
-            n->tx_frames += done;
+            n->tx_frames++;
         }
         if (first) {
             pthread_mutex_unlock(&n->txm);
@@ -473,22 +442,15 @@ static err_t netif_setup(struct netif *netif)
 /* ---------------- RX ---------------- */
 
 /* Core lock held. reader_input: the NCM reader is handing a transfer's frames to lwIP (rx_deliver), so its
- * flush_acks follows. ack_seg: data segments of the current transfer the hook has seen (cp_net_ack_every). */
+ * flush_acks follows. */
 static int reader_input;
-static unsigned ack_seg;
 
 void cp_net_ack_hook(struct tcp_pcb *pcb)
 {
-    if (cp_net_quick_ack == CP_NET_ACK_EACH) {
-        tcp_set_flags(pcb, TF_ACK_DELAY);               /* tcp_ack() sends this one's ACK at once */
-    } else if (cp_net_quick_ack == CP_NET_ACK_TRANSFER && reader_input) {
-        /* Only for frames from the reader: another netif's (the host tests' loopback) has no flush after it, and
-         * keeps lwIP's own rule. */
-        if (cp_net_ack_every > 0 && ++ack_seg % (unsigned)cp_net_ack_every == 0)
-            tcp_set_flags(pcb, TF_ACK_DELAY);           /* the Nth: at once */
-        else
-            tcp_clear_flags(pcb, TF_ACK_DELAY);         /* only marked: flush_acks sends it at the transfer's end */
-    }
+    /* Only for frames from the reader: another netif's (the host tests' loopback) has no flush after it, and keeps
+     * lwIP's own rule. */
+    if (reader_input)
+        tcp_clear_flags(pcb, TF_ACK_DELAY);             /* only marked: flush_acks sends it at the transfer's end */
 }
 
 /* Every checksum lwIP computes (LWIP_CHKSUM in lwipopts.h). Those of 512 bytes or more (received and sent data,
@@ -509,7 +471,7 @@ u16_t cp_lwip_chksum(const void *dataptr, int len)
     return sum;
 }
 
-/* Core lock held, after one bulk IN transfer's frames (CP_NET_ACK_TRANSFER): the ACK lwIP's rule left for its fast
+/* Core lock held, after one bulk IN transfer's frames: the ACK lwIP's rule left for its fast
  * timer (an odd last segment) goes now, as tcp_fasttmr would send it. */
 static void flush_acks(void)
 {
@@ -528,7 +490,7 @@ static void rx_deliver(struct cp_net *n, int last, unsigned in_xfer)
 {
     unsigned i, k = n->nrxq;
     uint64_t t0, t1, t2, prev;
-    int flush = last && in_xfer && cp_net_quick_ack == CP_NET_ACK_TRANSFER;
+    int flush = last && in_xfer;
     if (!k && !flush)
         return;
     t0 = cp_cycles_ns();
@@ -689,7 +651,6 @@ static void rx_transfer(struct cp_net *n, const uint8_t *data, size_t got)
     unsigned long long bytes0 = n->rxt.copy_bytes;
     unsigned in_xfer;
     int frames;
-    ack_seg = 0;                    /* cp_net_ack_every counts this transfer's segments (hook, core lock) */
     n->xfer_tcp = 0;
     frames = ncm_parse_transfer(data, got, on_frame, n);
     if (frames < 0 && !(n->bad_blocks++ % 100))
@@ -720,32 +681,23 @@ static void tx_timing(void *arg)
     struct cp_net *n = arg;
     uint64_t now = now_us(), cpu = thread_cpu_us();
     double secs = (double)(now - n->txt.start_us) / 1e6;
-    char rule[64];
-    if (cp_net_quick_ack == CP_NET_ACK_EACH)
-        snprintf(rule, sizeof(rule), "every segment at once");
-    else if (cp_net_quick_ack != CP_NET_ACK_TRANSFER)
-        snprintf(rule, sizeof(rule), "lwIP's delayed ACK");
-    else if (cp_net_ack_every > 0)
-        snprintf(rule, sizeof(rule), "every %d segments + a transfer's last", cp_net_ack_every);
-    else
-        snprintf(rule, sizeof(rule), "1 per USB transfer");
     if (n->slots)
         pthread_mutex_lock(&n->txm);
     if (n->txt.start_us)
-        LOGI(TAG, "timing net tx %.1f s: %u bulk OUT, %llu KB, %.2f avg / %.2f max ms each (%s) | lwIP thread cpu %llu ms (%.1f%%, timers: frames are handled by the reader), prio %d, ACK %s | pure ACKs %u within transfers, %u at a transfer's end, %u from other threads (window updates, timers)",
+        LOGI(TAG, "timing net tx %.1f s: %u bulk OUT, %llu KB, %.2f avg / %.2f max ms each (%s) | lwIP thread cpu %llu ms (%.1f%%, timers: frames are handled by the reader), prio %d, ACK 1 per USB transfer | pure ACKs %u within transfers, %u at a transfer's end, %u from other threads (window updates, timers)",
              secs, n->txt.n, n->txt.bytes / 1024, n->txt.n ? (double)n->txt.sum_us / n->txt.n / 1000.0 : 0.0,
              n->txt.max_us / 1000.0, n->slots ? "writer thread" : "core lock held",
              (unsigned long long)(cpu - n->txt.cpu0_us) / 1000,
-             secs > 0 ? (double)(cpu - n->txt.cpu0_us) / 1e4 / secs : 0.0, thread_prio(), rule,
+             secs > 0 ? (double)(cpu - n->txt.cpu0_us) / 1e4 / secs : 0.0, thread_prio(),
              n->acks[ACK_INLINE], n->acks[ACK_FLUSH], n->acks[ACK_OTHER]);
     memset(n->acks, 0, sizeof(n->acks));
     if (n->slots) {
         uint64_t wcpu = n->wcpu_us - n->wcpu0;
         LOGI(TAG, "timing net txq: %u frames, waited %.2f avg / %.2f max ms, most waiting %u of %u, %u dropped "
-                  "(queue full), batch %d | writer woken %u times (%u frames queued while it was busy: no signal), "
+                  "(queue full) | writer woken %u times (%u frames queued while it was busy: no signal), "
                   "writer cpu %llu ms (%.1f%%)", n->txq.frames,
              n->txq.frames ? (double)n->txq.wait_us / n->txq.frames / 1000.0 : 0.0, n->txq.wait_max_us / 1000.0,
-             n->txq.max_count, TX_SLOTS, n->txq.full, n->batch, n->txq.wakes, n->txq.wakes_skipped,
+             n->txq.max_count, TX_SLOTS, n->txq.full, n->txq.wakes, n->txq.wakes_skipped,
              (unsigned long long)(wcpu / 1000u), secs > 0 ? (double)wcpu / 1e4 / secs : 0.0);
         memset(&n->txq, 0, sizeof(n->txq));
         n->wcpu0 = n->wcpu_us;
@@ -1029,8 +981,7 @@ struct cp_net *cp_net_start(struct cp_usb_ncm *ncm, char *address, size_t size)
         return NULL;
     }
     make_mac(n);
-    n->batch = cp_net_tx_batch;
-    if (cp_net_tx_thread && (n->slots = malloc(TX_SLOTS * sizeof(*n->slots)))) {
+    if ((n->slots = malloc(TX_SLOTS * sizeof(*n->slots)))) {
         pthread_mutex_init(&n->txm, NULL);
         pthread_cond_init(&n->txc, NULL);
         if (pthread_create(&n->writer, NULL, writer_main, n) != 0) {
@@ -1072,7 +1023,7 @@ struct cp_net *cp_net_start(struct cp_usb_ncm *ncm, char *address, size_t size)
     }
     n->reader_running = 1;
     snprintf(address, size, "%s", text);
-    LOGI(TAG, "NCM interface up: mac %s, address %s, mtu %u", n->mac_text, text, n->netif.mtu);
+    LOGI(TAG, "NCM interface up: mtu %u", n->netif.mtu);
     return n;
 }
 
