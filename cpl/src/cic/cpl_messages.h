@@ -48,8 +48,11 @@
 #define CPL_MSG_S_OFF "Off"
 #define CPL_MSG_S_LEFT "Left"
 #define CPL_MSG_S_RIGHT "Right"
-#define CPL_MSG_S_NOTE "FPS, audio buffer, mirroring, steering wheel: from the next Connect"
+#define CPL_MSG_S_GAIN "Volume boost"
+/* One line on the page, about 28 characters. The rows with a '*' are read at Connect. */
+#define CPL_MSG_S_NOTE "* = from the next Connect"
 #define CPL_MSG_S_SAVED "Saved, from the next Connect"
+#define CPL_MSG_S_SAVED_NOW "Saved"
 #define CPL_MSG_S_NOT_SAVED "Not saved"
 /* Why auto-open does not run, after its On/Off: "Auto-open: Off (crash)" */
 #define CPL_MSG_AUTO_CRASH "crash" /* crashed during an auto start */

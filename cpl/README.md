@@ -103,19 +103,35 @@ to the list, which shows the new value. Back goes up one page:
 | --- | --- | --- | --- |
 | Max FPS | 10, 15, 20, 25, 30, 45, 60 | `maxfps.txt` | next Connect |
 | Audio buffer | 200, 300, 400, 500, 700, 1000 ms | `dra300_ms.txt` | next Connect |
+| Volume boost | Off, +3, +6, +9 dB | `media_gain_db.txt` (`3`, `6` or `9`) | at once |
 | Screen mirroring | On / Off | `mirror.on` | next Connect |
 | Steering wheel | Left / Right | `drive.txt` | next Connect |
 | Auto-open | On / Off | `autostart.off` | at once |
 | Logging | On / Off | `logs.on` | at once |
 
-The four files are written by a thread of their own (temporary file, then rename), never by the HMI thread; the line
-under the list shows "Saved, from the next Connect" or "Not saved" when that is done. If auto-open cannot run, its row
+The rows that wait for the next Connect carry a `*`, and the line under the list says so. The first five files are
+written by a thread of their own (temporary file, then rename), never by the HMI thread; the line under the list shows
+"Saved", "Saved, from the next Connect" or "Not saved" when that is done. If auto-open cannot run, its row
 says why: "Auto-open: Off (crash)", "(noHMI)", "(noUSB)" or "(pause)". A stick installed later still sets these files
-from its `CPLSET/`: `dra300_ms.txt` and the files its `switches.list` names (`maxfps.txt`, `autostart.off`, `mirror.on`)
-as the stick has them, removed when it has none; `drive.txt` and `logs.on` only when the stick has them. The pages are
-plain RHMI states with buttons and labels, like the main page, opened with their actionEvent. Each page's title is its
-hmiState's `textModel` (BMW's RHMI attribute for a state's title, so it can be translated), with the English title in
-`text`; the texts come from libcicplay.so, which the Settings button loads as Connect does.
+from its `CPLSET/`: `dra300_ms.txt` and the files its `switches.list` names (`maxfps.txt`, `autostart.off`, `mirror.on`,
+`media_gain_db.txt`) as the stick has them, removed when it has none; `drive.txt` and `logs.on` only when the stick has
+them. The pages are plain RHMI states with buttons and labels, like the main page, opened with their actionEvent. Each
+page's title is its hmiState's `textModel` (BMW's RHMI attribute for a state's title, so it can be translated), with the
+English title in `text`; the texts come from libcicplay.so, which the Settings button loads as Connect does.
+
+### Volume boost
+
+CarPlay's music goes to the CIC at the level the phone sends it (digital full scale stays full scale), but the CIC can
+play it quieter than its own Bluetooth audio at the same volume setting. The boost makes the music louder before it goes
+to the CIC, with a peak limiter (1.75 ms look-ahead, both channels together) so that nothing clips. Off is the default
+and leaves the samples as they are. Quiet music gets the full 3, 6 or 9 dB; music that is already mastered loud has no
+room left and gets less (a typical loud master about 2, 3.5 and 4 dB). Only music and other media are boosted, never
+calls, Siri or navigation prompts, and while a prompt plays the boost is off. If the file holds anything but `3`, `6` or
+`9`, the boost is off.
+
+CarPlay plays as the CIC's AUX input. Where the CIC's menu has a volume for the AUX input (CD/Multimedia, External
+devices, AUX front, Volume), it may act on CarPlay as well (not tested) and would cost no dynamics. With `logs.on`, the
+`STAT` lines of libcicplay's log show the music's peak before the boost (of 32767) and the gain in use.
 
 ## Languages
 

@@ -15,6 +15,8 @@
       <raAction id="536" /><raAction id="537" /><raAction id="538" /><raAction id="539" />
       <raAction id="540" /><raAction id="541" /><raAction id="542" /><raAction id="543" />
       <raAction id="544" /><raAction id="545" /><raAction id="546" /><raAction id="547" />
+      <raAction id="585" /><raAction id="586" /><raAction id="587" /><raAction id="588" />
+      <raAction id="589" />
       <hmiAction id="640" target="600" />
       <hmiAction id="641" target="610" />
       <hmiAction id="642" target="620" />
@@ -22,6 +24,7 @@
       <hmiAction id="644" target="660" />
       <hmiAction id="645" target="670" />
       <hmiAction id="646" target="680" />
+      <hmiAction id="647" target="690" />
     </actions>
     <models>
       <raDataModel id="382" />
@@ -38,6 +41,8 @@
       <raDataModel id="574" /><raDataModel id="575" /><raDataModel id="576" /><raDataModel id="577" />
       <raDataModel id="578" /><raDataModel id="579" /><raDataModel id="580" /><raDataModel id="581" />
       <raDataModel id="582" /><raDataModel id="583" /><raDataModel id="584" />
+      <raDataModel id="590" /><raDataModel id="591" /><raDataModel id="592" /><raDataModel id="593" />
+      <raDataModel id="594" /><raDataModel id="595" />
       <raDataRequestModel id="430" modelType="vehicle.location" />
       <raDataRequestModel id="431" modelType="mmi.language" />
     </models>
@@ -55,6 +60,7 @@
         <components>
           <button id="601" action="521" text="" model="550" />
           <button id="602" action="522" text="" model="551" />
+          <button id="608" action="585" text="" model="590" />
           <button id="603" action="523" text="" model="552" />
           <button id="604" action="524" text="" model="553" />
           <button id="605" action="525" text="" model="554" />
@@ -107,6 +113,14 @@
           <button id="683" action="547" text="" model="583" />
         </components>
       </hmiState>
+      <hmiState id="690" text="Volume boost" textModel="591">
+        <components>
+          <button id="692" action="586" text="" model="592" />
+          <button id="693" action="587" text="" model="593" />
+          <button id="694" action="588" text="" model="594" />
+          <button id="695" action="589" text="" model="595" />
+        </components>
+      </hmiState>
       <terminalUI id="410" action="411" text="Apple CarPlay">
         <properties><property id="26" value="2,0,8" /></properties>
         <components />
@@ -122,6 +136,7 @@
       <actionEvent id="654" action="644" />
       <actionEvent id="655" action="645" />
       <actionEvent id="656" action="646" />
+      <actionEvent id="657" action="647" />
     </events>
   </pluginApp>
 </pluginApps>

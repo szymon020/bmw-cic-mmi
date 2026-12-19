@@ -117,6 +117,8 @@ int cicplay_prompt_wanted(void);
 void cicplay_prompt_connection(int);
 int cicplay_dra300_probe(void);
 int cicplay_audio_state(void);
+int cicplay_media_boost_file(void);
+void cicplay_media_boost(int);
 int cicplay_rgb_offered(void);
 int cicplay_rgb_start(void);
 int cicplay_rgb_poll(void);
@@ -4103,37 +4105,42 @@ static int ao_set(int on) {
     clog("Auto-open off");
     return touch(CPL_AUTO_OFF, 1) != 0;
 }
-/* ---------------- Settings button and its pages (CPPlugin.xml 520..547, 550..584, 600..683) ---------------- */
-/* Main page: Settings (action 520) opens page 600, one row per setting with its value (rows 521..526) and a note. A
- * row opens the setting's own page with its choices: 610 (Max FPS, 527..533), 620 (audio buffer, 534..539), 630, 660,
- * 670, 680 (two choices each, 540..547: mirroring, steering wheel, auto-open, logging), the current one marked.
+/* ---------------- Settings button and its pages (CPPlugin.xml 520..547, 550..595, 600..695) ---------------- */
+/* Main page: Settings (action 520) opens page 600, one row per setting with its value (rows 521..526, 585) and a note.
+ * A row opens the setting's own page with its choices: 610 (Max FPS, 527..533), 620 (audio buffer, 534..539), 630, 660,
+ * 670, 680 (two choices each, 540..547: mirroring, steering wheel, auto-open, logging), 690 (volume boost, 586..589),
+ * the current one marked.
  * Pressing one picks it and goes back to page 600, where the note tells when it was saved; Back goes up one page.
  * Pages are opened with their actionEvent (triggerEvent, as page 410 is); only hmiState, button, label and raDataModel
  * are used, as on the main page. A page's title is its hmiState's textModel, BMW's attribute for that; its text= is
  * the English one. Runs on the HMI thread (CPPlugin.so's onSetting). Max FPS, audio buffer, mirroring and steering
  * wheel are files read at Connect: written by set_writer (a thread of its own, temporary file + rename), so a sleeping
- * HDD never holds the HMI thread. Auto-open and logging act at once. */
+ * HDD never holds the HMI thread. The volume boost is a file too, but acts at once, as auto-open and logging do; the
+ * rows that wait for the next Connect carry a '*', which the note explains. */
 enum {
-    SET_ROWS = 6, SET_FPS_N = 7, SET_AUD_N = 6, SET_ACTIONS = 28,
+    SET_ROWS = 7, SET_FPS_N = 7, SET_AUD_N = 6, SET_GAIN_N = 4, SET_ACTIONS = 33,
+    SET_A_GAIN = 28,                                       /* its row's action (585), then its choices */
     SET_M_ROW = 550, SET_M_NOTE = 556, SET_M_TITLE = 584,  /* page 600: rows 550..555, note, title */
     SET_M_FPS = 557, SET_M_AUD = 565, SET_M_TGL = 572,     /* each choices page: its title, then its choices */
-    SET_EV_PAGE = 650, SET_EV_ROW = 651                    /* 651..656: the choices pages, by row */
+    SET_M_GROW = 590, SET_M_GAIN = 591,                    /* volume boost: its row on page 600; its title, choices */
+    SET_EV_PAGE = 650, SET_EV_ROW = 651                    /* 651..657: the choices pages, by row */
 };
-/* Rows in page order: first the four files read at Connect (also g_set_want's and kSetFile's order), then the two
- * that act at once. */
-enum { SR_FPS, SR_AUDIO, SR_MIRROR, SR_DRIVE, SR_AUTO, SR_LOGS };
-static const unsigned char kSetWord[SET_ROWS] = {CPL_S_FPS, CPL_S_AUDIO, CPL_S_MIRROR, CPL_S_DRIVE, CPL_S_AUTO, CPL_S_LOGS};
+/* Rows: first the four files read at Connect, then those that act at once (the page shows SR_GAIN third). */
+enum { SR_FPS, SR_AUDIO, SR_MIRROR, SR_DRIVE, SR_AUTO, SR_LOGS, SR_GAIN };
+static const unsigned char kSetWord[SET_ROWS] = {CPL_S_FPS, CPL_S_AUDIO, CPL_S_MIRROR, CPL_S_DRIVE, CPL_S_AUTO, CPL_S_LOGS, CPL_S_GAIN};
 static const unsigned short kSetFps[SET_FPS_N] = {10, 15, 20, 25, 30, 45, 60};
 static const unsigned short kSetAudMs[SET_AUD_N] = {200, 300, 400, 500, 700, 1000};
-static const char* const kSetFile[4] = {CPL_FPS_TXT, CPL_DRA300_MS_TXT, CPL_MIRROR_ON, CPL_DRIVE_TXT};   /* by row */
-static volatile int g_set_val[SET_ROWS];       /* fps, ms, mirror 0/1, drive 0 LHD / 1 RHD, auto-open 0/1, logs 0/1 */
-static volatile int g_set_note = 0;            /* page 600's note: 0 what needs a new Connect, 1 saved, 2 not saved */
+static const char* const kSetFile[SET_ROWS] = {CPL_FPS_TXT, CPL_DRA300_MS_TXT, CPL_MIRROR_ON, CPL_DRIVE_TXT, 0, 0,
+                                               CPL_MEDIA_GAIN_TXT};   /* by row; 0: not set_writer's */
+static volatile int g_set_val[SET_ROWS];       /* fps, ms, mirror 0/1, drive 0 LHD / 1 RHD, auto-open 0/1, logs 0/1, dB */
+static volatile int g_set_note = 0;            /* page 600's note: 0 what '*' means, 1 saved, 2 not saved, 3 saved and
+                                                  already in use */
 static volatile int g_set_row = -1;            /* the row whose choices page was opened last */
 static volatile int g_set_shown = 0;           /* the pages have been filled in once */
 static volatile int g_wide = 0;                /* CPPlugin.so handles any UTF-8 text (it told us the language) */
 static unsigned long g_set_mtx[16];
 static volatile int g_set_mtx_ready = 0;
-static int g_set_want[4];                      /* under g_set_mtx: values waiting for set_writer, by file row */
+static int g_set_want[SET_ROWS];               /* under g_set_mtx: values waiting for set_writer, by row */
 static unsigned g_set_dirty = 0, g_set_busy = 0;
 
 /* The first number in a file, or def (no file, no number). */
@@ -4155,12 +4162,18 @@ static void set_load() {
         g_set_val[SR_AUDIO] = set_read_int(CPL_DRA300_MS_TXT, CPL_DRA300_MS);
         g_set_val[SR_MIRROR] = file_exists(CPL_MIRROR_ON);
         g_set_val[SR_DRIVE] = set_read_int(CPL_DRIVE_TXT, 0) == 1;
+        g_set_val[SR_GAIN] = cicplay_media_boost_file();
     }
     g_set_val[SR_AUTO] = !ao_is_off();
     g_set_val[SR_LOGS] = g_logs != 0;
 }
-/* A row's value as text: a number (fps, "300 ms") or a word. */
+/* A row's value as text: a number (fps, "300 ms", "+6 dB") or a word. */
 static unsigned set_value(char* b, unsigned n, unsigned cap, int row, int v) {
+    if (row == SR_GAIN && v) {
+        n = put_cap(b, n, cap, "+");
+        if (n + 12 < cap) n = put_int(b, n, v);
+        return put_cap(b, n, cap, " dB");
+    }
     if (row == SR_FPS || row == SR_AUDIO) {
         if (n + 12 < cap) n = put_int(b, n, v);
         return row == SR_AUDIO ? put_cap(b, n, cap, " ms") : n;
@@ -4182,25 +4195,26 @@ static void set_send(void* app, int row) {
     char b[200];
     for (int r = 0; r < SET_ROWS; ++r) {
         unsigned n = cpl_set_put(b, 0, sizeof b, kSetWord[r], g_lang);
-        n = put_cap(b, n, sizeof b, ": ");
+        n = put_cap(b, n, sizeof b, r <= SR_DRIVE ? "*: " : ": ");
         n = set_value(b, n, sizeof b, r, g_set_val[r]);
         if (r == SR_AUTO) n = set_auto_why(b, n, sizeof b);
         b[n] = 0;
-        ui(app, SET_M_ROW + r, b);
+        ui(app, r == SR_GAIN ? SET_M_GROW : SET_M_ROW + r, b);
     }
     int note = g_set_note;
-    b[cpl_set_put(b, 0, sizeof b, note == 1 ? CPL_S_SAVED : note == 2 ? CPL_S_NOT_SAVED : CPL_S_NOTE, g_lang)] = 0;
+    b[cpl_set_put(b, 0, sizeof b, note == 1 ? CPL_S_SAVED : note == 2 ? CPL_S_NOT_SAVED
+                              : note == 3 ? CPL_S_SAVED_NOW : CPL_S_NOTE, g_lang)] = 0;
     ui(app, SET_M_NOTE, b);
     b[cpl_word_put(b, 0, sizeof b, CPL_W_BTN_SETTINGS, g_lang)] = 0;
     ui(app, SET_M_TITLE, b);
     if (row < 0 || row >= SET_ROWS) return;
     b[cpl_set_put(b, 0, sizeof b, kSetWord[row], g_lang)] = 0;
-    int title = row == SR_FPS ? SET_M_FPS : row == SR_AUDIO ? SET_M_AUD : SET_M_TGL + 3 * (row - SR_MIRROR);
+    int title = row == SR_FPS ? SET_M_FPS : row == SR_AUDIO ? SET_M_AUD : row == SR_GAIN ? SET_M_GAIN : SET_M_TGL + 3 * (row - SR_MIRROR);
     ui(app, title, b);
-    int count = row == SR_FPS ? SET_FPS_N : row == SR_AUDIO ? SET_AUD_N : 2;
+    int count = row == SR_FPS ? SET_FPS_N : row == SR_AUDIO ? SET_AUD_N : row == SR_GAIN ? SET_GAIN_N : 2;
     for (int i = 0; i < count; ++i) {
         /* choice 0 of the two-choice page: On (Left for the steering wheel), choice 1: Off (Right) */
-        int v = row == SR_FPS ? kSetFps[i] : row == SR_AUDIO ? kSetAudMs[i] : row == SR_DRIVE ? i : !i;
+        int v = row == SR_FPS ? kSetFps[i] : row == SR_AUDIO ? kSetAudMs[i] : row == SR_GAIN ? 3 * i : row == SR_DRIVE ? i : !i;
         unsigned n = 0;
         if (v == g_set_val[row]) n = put_cap(b, n, sizeof b, g_wide ? "\xe2\x80\xa2 " : "* ");   /* U+2022 bullet */
         b[set_value(b, n, sizeof b, row, v)] = 0;
@@ -4235,22 +4249,23 @@ static int set_write(int row, int v) {
 }
 static void* set_writer(void*) {
     for (;;) {
-        int want[4];
+        int want[SET_ROWS];
         pthread_mutex_lock(g_set_mtx);
         unsigned d = g_set_dirty; g_set_dirty = 0;
-        for (int r = 0; r < 4; ++r) want[r] = g_set_want[r];
+        for (int r = 0; r < SET_ROWS; ++r) want[r] = g_set_want[r];
         if (!d) g_set_busy = 0;
         pthread_mutex_unlock(g_set_mtx);
         if (!d) return 0;
-        int note = 1;
-        for (int r = 0; r < 4; ++r) {
+        int note = d == 1u << SR_GAIN ? 3 : 1;
+        for (int r = 0; r < SET_ROWS; ++r) {
             if (!(d & (1u << r))) continue;
             int ok = set_write(r, want[r]);
             char m[96]; unsigned k = put_str(m, 0, ok ? "settings: written " : "settings: NOT written ");
             k = put_str(m, k, kSetFile[r]); m[k] = 0; clog_val(m, want[r]);
-            if (!ok) g_set_val[r] = r == SR_MIRROR ? file_exists(CPL_MIRROR_ON) : r == SR_DRIVE ? set_read_int(CPL_DRIVE_TXT, 0) == 1
+            if (!ok) g_set_val[r] = r == SR_GAIN ? cicplay_media_boost_file() : r == SR_MIRROR ? file_exists(CPL_MIRROR_ON) : r == SR_DRIVE ? set_read_int(CPL_DRIVE_TXT, 0) == 1
                                                    : set_read_int(kSetFile[r], r == SR_FPS ? CPL_FPS : CPL_DRA300_MS);
             if (!ok) note = 2;
+            if (r == SR_GAIN) cicplay_media_boost(g_set_val[r]);   /* again: a display started meanwhile read the old file */
         }
         g_set_note = note;
         set_show(g_app, g_set_row);
@@ -4290,15 +4305,16 @@ static int set_action(void* app, int i) {
         return 0;
     }
     if (!g_set_shown) return 0;   /* a choice from a page CPPlugin's 520 never filled in */
-    if (i <= SET_ROWS) {
-        int row = i - 1;
+    if (i <= SR_GAIN || i == SET_A_GAIN) {
+        int row = i == SET_A_GAIN ? (int)SR_GAIN : i - 1;
         g_set_row = row;
         set_show(app, row);
         host_trigger(app, SET_EV_ROW + row);
         return 0;
     }
-    int k = i - 1 - SET_ROWS, row, v;
-    if (k < SET_FPS_N) { row = SR_FPS; v = kSetFps[k]; }
+    int k = i - 1 - SR_GAIN, row, v;
+    if (i > SET_A_GAIN) { row = SR_GAIN; v = 3 * (i - SET_A_GAIN - 1); }
+    else if (k < SET_FPS_N) { row = SR_FPS; v = kSetFps[k]; }
     else if ((k -= SET_FPS_N) < SET_AUD_N) { row = SR_AUDIO; v = kSetAudMs[k]; }
     else {
         k -= SET_AUD_N; row = SR_MIRROR + k / 2;
@@ -4307,10 +4323,13 @@ static int set_action(void* app, int i) {
     if (row == SR_LOGS && g_logs != v) { clog_val("settings: logging", v); return 1; }   /* then hmi_on_logs */
     if (v != g_set_val[row]) {
         clog_val(row == SR_FPS ? "settings: max fps" : row == SR_AUDIO ? "settings: audio buffer ms"
-                 : row == SR_MIRROR ? "settings: mirroring" : row == SR_AUTO ? "settings: auto-open" : "settings: RHD", v);
+                 : row == SR_MIRROR ? "settings: mirroring" : row == SR_AUTO ? "settings: auto-open" : row == SR_GAIN ? "settings: volume boost dB" : "settings: RHD", v);
         g_set_val[row] = v; g_set_note = 0;
         if (row == SR_AUTO) { if (!ao_set(v)) g_set_note = 2; }
-        else set_queue(row, v);
+        else {
+            if (row == SR_GAIN) cicplay_media_boost(v);
+            set_queue(row, v);
+        }
     }
     set_back(app, row);
     return 0;
@@ -4421,7 +4440,7 @@ extern "C" void cicplay_hmi_status(void* app, const char* en) {
     else status_remember(en);
 }
 
-/* The Settings button and its pages (CPPlugin.so's onSetting, HMI thread): i = action id - 520. Returns 1 when
+/* The Settings button and its pages (CPPlugin.so's onSetting, HMI thread): i = action id - 520, from 28 on 585 +. Returns 1 when
  * CPPlugin.so is to switch logging on or off itself (it owns logs.on and its own flag). */
 extern "C" int cicplay_hmi_settings(void* app, int i) {
     return app && i >= 0 && i < SET_ACTIONS ? set_action(app, i) : 0;
