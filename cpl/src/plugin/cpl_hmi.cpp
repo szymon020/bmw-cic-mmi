@@ -275,7 +275,6 @@ static void ui_send(void* a, unsigned m, const char* v, int remember) {
     g_host.ui(a, m, out);
 }
 static void ui(void* a, unsigned m, const char* v) { ui_send(a, m, v, 1); }
-static inline int host_tick(void* a, unsigned m, int on) { return a && g_host.tick && g_host.tick(a, m, on); }
 static inline void host_trigger(void* a, unsigned e) { if (a && g_host.trigger_event) g_host.trigger_event(a, e); }
 static inline void location_activate(void* a) { if (a && g_host.location_activate) g_host.location_activate(a); }
 static int spawn(void* (*fn)(void*)) {
@@ -4104,25 +4103,23 @@ static int ao_set(int on) {
     clog("Auto-open off");
     return 1;
 }
-/* ---------------- Settings button and its page (CPPlugin.xml 520..522, 550..561, 600..604) ---------------- */
+/* ---------------- Settings button and its page (CPPlugin.xml 520..522, 550..553, 600..604) ---------------- */
 /* Main page: Settings (action 520) opens page 600 with its actionEvent (triggerEvent, as page 410 is): Logging (521)
- * and Auto-open (522), one press on or off, and a note that is only there when that could not be saved. The rows are
- * BMW's checkboxes: model is a raBoolModel, the tick, textModel the text. HmiMain does not move the tick on a press, it
- * only shows the model, so the tick is what this code last sent: how the setting really is. The page's title is its
- * hmiState's textModel; its text= is the English one. Runs on the HMI thread (CPPlugin.so's onSetting). */
+ * and Auto-open (522), one press on or off, and a note that is only there when that could not be saved. A row
+ * that is on starts with a bullet, which shows how the setting really is. Only hmiState, button, label and raDataModel
+ * are used, as on the main page. The page's title is its hmiState's textModel; its text= is the English one. Runs on the HMI thread (CPPlugin.so's onSetting). */
 enum {
     SET_ACTIONS = 3,
-    SET_M_TITLE = 550, SET_M_LOGS = 551, SET_M_AUTO = 552, SET_M_NOTE = 553,   /* texts */
-    SET_T_LOGS = 560, SET_T_AUTO = 561,                                        /* ticks */
+    SET_M_TITLE = 550, SET_M_LOGS = 551, SET_M_AUTO = 552, SET_M_NOTE = 553,
     SET_EV_PAGE = 650
 };
-static volatile int g_set_auto = 0;      /* auto-open's tick */
+static volatile int g_set_auto = 0;      /* auto-open's row: on */
 static volatile int g_set_failed = 0;    /* the last change could not be saved */
 static volatile int g_set_shown = 0;     /* the page has been filled in once */
 
-/* A row's tick; b: the start of its text, a '*' if HmiMain cannot be told the tick. */
-static unsigned set_tick(void* app, unsigned model, int on, char* b, unsigned cap) {
-    return host_tick(app, model, on) || !on ? 0 : put_cap(b, 0, cap, "* ");
+/* The marker of what is on or chosen (U+2022 bullet) at the start of a row's text b. */
+static unsigned set_mark(int on, char* b, unsigned cap) {
+    return on ? put_cap(b, 0, cap, "\xe2\x80\xa2 ") : 0;
 }
 /* Why auto-open does not run though it is on, or is off without being set to: after its name. */
 static unsigned set_auto_why(char* b, unsigned n, unsigned cap) {
@@ -4137,10 +4134,10 @@ static void set_send(void* app) {
     char b[200];
     b[cpl_word_put(b, 0, sizeof b, CPL_W_BTN_SETTINGS, g_lang)] = 0;
     ui(app, SET_M_TITLE, b);
-    unsigned n = set_tick(app, SET_T_LOGS, g_logs, b, sizeof b);
+    unsigned n = set_mark(g_logs, b, sizeof b);
     b[cpl_set_put(b, n, sizeof b, CPL_S_LOGS, g_lang)] = 0;
     ui(app, SET_M_LOGS, b);
-    n = set_tick(app, SET_T_AUTO, g_set_auto, b, sizeof b);
+    n = set_mark(g_set_auto, b, sizeof b);
     n = cpl_set_put(b, n, sizeof b, CPL_S_AUTO, g_lang);
     b[set_auto_why(b, n, sizeof b)] = 0;
     ui(app, SET_M_AUTO, b);
