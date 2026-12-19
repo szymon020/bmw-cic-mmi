@@ -196,15 +196,11 @@ static WideCtor sh_wide_ctor = 0;
 static WideDtor sh_wide_dtor = 0;
 static WideUpdate sh_wide_update = 0;
 static int sh_wide_ok = 0;
-/* updateModel(unsigned, bool), also by dlsym: the tick of a checkbox or radiobutton (its raBoolModel). */
-typedef void (*TickUpdate)(bmw::PluginApp* app, unsigned model, bool on);
-static TickUpdate sh_tick_update = 0;
 static void sh_wide_init(void* self) {
     sh_wide_ctor = (WideCtor)dlsym(self, "_ZN3bmw11BasicStringItEC1EPKt");
     sh_wide_dtor = (WideDtor)dlsym(self, "_ZN3bmw11BasicStringItED1Ev");
     sh_wide_update = (WideUpdate)dlsym(self, "_ZN3bmw9PluginApp11updateModelEjRKNS_11BasicStringItEE");
     sh_wide_ok = sh_wide_ctor && sh_wide_dtor && sh_wide_update;
-    sh_tick_update = (TickUpdate)dlsym(self, "_ZN3bmw9PluginApp11updateModelEjb");
 }
 /* UTF-8 -> UTF-16 units (2- and 3-byte sequences; nothing of ours is outside the BMP). A byte that does not start a
  * complete sequence is taken as the Latin-1 character it is. */
@@ -221,13 +217,13 @@ static void sh_widen(const char* text, unsigned short* out, unsigned cap) {
     }
     out[n] = 0;
 }
-/* One UTF-16 unit as Latin-1; Polish letters lose their accent. */
+/* One UTF-16 unit as Latin-1; Polish letters lose their accent, the settings pages' bullet becomes '*'. */
 static char sh_latin(unsigned short c) {
-    static const unsigned short kFrom[16] = {0x104, 0x105, 0x106, 0x107, 0x118, 0x119, 0x141, 0x142, 0x143, 0x144,
-                                             0x15a, 0x15b, 0x179, 0x17a, 0x17b, 0x17c};
-    static const char kTo[] = "AaCcEeLlNnSsZzZz";
+    static const unsigned short kFrom[17] = {0x104, 0x105, 0x106, 0x107, 0x118, 0x119, 0x141, 0x142, 0x143, 0x144,
+                                             0x15a, 0x15b, 0x179, 0x17a, 0x17b, 0x17c, 0x2022};
+    static const char kTo[] = "AaCcEeLlNnSsZzZz*";
     if (c < 0x100) return (char)c;
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < 17; ++i)
         if (c == kFrom[i]) return kTo[i];
     return '?';
 }
@@ -251,12 +247,6 @@ static void sh_ui(void* a, unsigned m, const char* v) {
     sh_wide_ctor(&str, w);
     sh_wide_update(app, m, &str);
     sh_wide_dtor(&str);
-}
-static int sh_tick(void* a, unsigned m, int on) {
-    if (!a || !sh_tick_update) return 0;
-    ShUiGuard g;
-    sh_tick_update(static_cast<bmw::PluginApp*>(a), m, on != 0);
-    return 1;
 }
 
 /* ---------------- page language (cpl_i18n.h) ---------------- */
@@ -350,7 +340,6 @@ static int load_hmi(void* app) {
         host.hmi_pu_fn = sh_hmi_pu_fn;
         host.logs_on = sh_logs;
         host.ui = &sh_ui;
-        host.tick = &sh_tick;
         host.trigger_event = &sh_trigger_event;
         host.location_activate = &sh_location_activate;
 #ifdef CPL_HMI_HOST_TEST
@@ -399,7 +388,6 @@ static void hmi_test_bind(bmw::PluginApp* a) {
     g_host.hmi_pu_fn = 0;
     g_host.logs_on = g_logs;
     g_host.ui = &sh_ui;
-    g_host.tick = &sh_tick;
     g_host.trigger_event = &sh_trigger_event;
     g_host.location_activate = &sh_location_activate;
     sh_hmi = &kHmiOps;
@@ -644,7 +632,7 @@ static bool onSetting(void* obj, const bmw::Parcel&) {
     sh_language_request(app);
     if (!load_hmi(app)) return true;   /* load_hmi has put the reason in the status line */
     int i = (int)((unsigned char*)obj - sh_set_obj);
-    if (i == 0) sh_logs = sh_file_exists(CPL_LOGS_ON);   /* as libcicplay does for the tick */
+    if (i == 0) sh_logs = sh_file_exists(CPL_LOGS_ON);   /* as libcicplay does for its row */
     if (sh_hmi_settings && sh_hmi_settings(app, i) == 1) sh_logs_toggle(app);
     return true;
 }
@@ -707,7 +695,7 @@ static void location_init(bmw::PluginApp* app) {
         addh(app, DATA_LANGUAGE, h);
         sh_lang_model = 1;
     }
-    sh_clog_val("GPS, mmi.language, UTF-16, ticks", g_vd.ok * 1000 + sh_lang_model * 100 + sh_wide_ok * 10 + (sh_tick_update != 0));
+    sh_clog_val("GPS, mmi.language, UTF-16", g_vd.ok * 100 + sh_lang_model * 10 + sh_wide_ok);
 }
 
 /* ---------------- HmiMain's voice-key handler, remembered before another plugin hooks it ---------------- */
