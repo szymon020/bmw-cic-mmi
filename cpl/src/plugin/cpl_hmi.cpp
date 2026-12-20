@@ -5020,22 +5020,29 @@ static unsigned set_gain_put(char* b, unsigned n, unsigned cap, int db) {
     if (n + 12 < cap) n = put_int(b, n, db);
     return put_cap(b, n, cap, " dB");
 }
-static void set_send(void* app) {
+/* all 0: only what another boost changes. HmiMain draws the page again for every model it is sent, changed or not. */
+static void set_send(void* app, int all) {
     char b[200];
-    b[cpl_word_put(b, 0, sizeof b, CPL_W_BTN_SETTINGS, g_lang)] = 0;
-    ui(app, SET_M_TITLE, b);
-    unsigned n = cpl_set_put(b, 0, sizeof b, CPL_S_GAIN, g_lang);
-    b[n] = 0;
-    ui(app, SET_M_GAIN_TITLE, b);
     int gain = g_set_gain;
-    n = put_cap(b, n, sizeof b, ": ");
-    b[set_gain_put(b, n, sizeof b, gain)] = 0;
-    ui(app, SET_M_GAIN, b);
+    unsigned n;
     for (int i = 0; i < SET_GAIN_N; ++i) {
-        n = set_tick(app, SET_T_GAIN_N + i, gain == 3 * i, b, sizeof b);
+        int on = gain == 3 * i, sent = host_tick(app, SET_T_GAIN_N + i, on);
+        if (sent && !all) continue;
+        n = sent || !on ? 0 : put_cap(b, 0, sizeof b, "* ");
         b[set_gain_put(b, n, sizeof b, 3 * i)] = 0;
         ui(app, SET_M_GAIN_N + i, b);
     }
+    n = cpl_set_put(b, 0, sizeof b, CPL_S_GAIN, g_lang);
+    b[n] = 0;
+    if (all) ui(app, SET_M_GAIN_TITLE, b);
+    n = put_cap(b, n, sizeof b, ": ");
+    b[set_gain_put(b, n, sizeof b, gain)] = 0;
+    ui(app, SET_M_GAIN, b);
+    b[g_set_failed ? cpl_set_put(b, 0, sizeof b, CPL_S_NOT_SAVED, g_lang) : put_cap(b, 0, sizeof b, " ")] = 0;
+    ui(app, SET_M_NOTE, b);
+    if (!all) return;
+    b[cpl_word_put(b, 0, sizeof b, CPL_W_BTN_SETTINGS, g_lang)] = 0;
+    ui(app, SET_M_TITLE, b);
     n = set_tick(app, SET_T_LOGS, g_logs, b, sizeof b);
     b[cpl_set_put(b, n, sizeof b, CPL_S_LOGS, g_lang)] = 0;
     ui(app, SET_M_LOGS, b);
@@ -5043,17 +5050,15 @@ static void set_send(void* app) {
     n = cpl_set_put(b, n, sizeof b, CPL_S_AUTO, g_lang);
     b[set_auto_why(b, n, sizeof b)] = 0;
     ui(app, SET_M_AUTO, b);
-    b[g_set_failed ? cpl_set_put(b, 0, sizeof b, CPL_S_NOT_SAVED, g_lang) : put_cap(b, 0, sizeof b, " ")] = 0;
-    ui(app, SET_M_NOTE, b);
 }
 /* Called after every change, by the HMI thread, the auto-open thread and gain_writer: the one that sees another's
  * change come in meanwhile sends again, so the pages never keep an older state. */
 static volatile unsigned g_set_gen = 0;
-static void set_show(void* app) {
+static void set_show(void* app, int all = 1) {
     if (!app) return;
     unsigned gen;
     ++g_set_gen;
-    do { gen = g_set_gen; set_send(app); } while (gen != g_set_gen);
+    do { gen = g_set_gen; set_send(app, all); } while (gen != g_set_gen);
 }
 /* Auto-open thread: its state changed, perhaps on its own (paused after failed starts). */
 static void set_auto_changed() {
@@ -5100,9 +5105,12 @@ static void* gain_writer(void*) {
         int newer = g_gain_want >= 0;
         pthread_mutex_unlock(g_set_mtx);
         if (newer) continue;                /* a later choice: only its result counts */
-        if (ok) { g_set_gain = db; cicplay_media_boost(db); }   /* again: a session started meanwhile read the old file */
-        else gain_failed();
-        set_show(g_app);
+        if (ok) {
+            cicplay_media_boost(db);        /* again: a session started meanwhile read the old file */
+            if (g_set_gain == db) continue; /* shown since the choice */
+            g_set_gain = db;
+        } else gain_failed();
+        set_show(g_app, 0);
     }
 }
 static void gain_set(int db) {
@@ -5136,7 +5144,7 @@ static int set_action(void* app, int i) {
     if (!g_set_shown) return 0;   /* a row or choice of a page CPPlugin's 520 never filled in */
     if (i == 1) return 1;         /* then hmi_on_logs */
     if (i == 3) {
-        if (g_set_failed) { g_set_failed = 0; set_show(app); }   /* a row's note does not belong on the boost page */
+        if (g_set_failed) { g_set_failed = 0; set_show(app, 0); }   /* a row's note does not belong on the boost page */
         host_trigger(app, SET_EV_GAIN);
         return 0;
     }
@@ -5144,7 +5152,7 @@ static int set_action(void* app, int i) {
         int db = 3 * (i - 4);
         if (db != g_set_gain) { clog_val("settings: volume boost dB", db); gain_set(db); }
         else g_set_failed = 0;
-        set_show(app);
+        set_show(app, 0);
         return 0;
     }
     g_set_failed = !ao_set(!g_set_auto);
