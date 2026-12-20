@@ -103,9 +103,9 @@ If `CHmiApplicationManager` cannot be resolved at runtime, `menu` and any `cic_h
 
 The CarPlay page has three buttons, Connect, Disconnect and **Settings**, then a blank line and the status line
 ("Waiting" while there is nothing else to say). Settings opens a page with three rows. Volume boost shows its value;
-pushing it opens a page with Off, +3, +6 and +9 dB, BMW's own tick on the current one, and pushing one picks it and goes
-back to the list. Logging and Auto-open have BMW's own checkbox: pushing one switches it on or off, and the list stays
-open. Back goes up one page, but every boost picked leaves two more pages to go back through (the boost page and the list):
+pushing it opens a page with Off, +3, +6 and +9 dB, BMW's own tick on the current one. Pushing one picks it and the page
+stays open, so the next one can be tried right away. Logging and Auto-open have BMW's own checkbox: pushing one switches
+it on or off, and the list stays open. Back goes up one page:
 
 | Row | File in `/mnt/hbdebug/cpl` | Takes effect |
 | --- | --- | --- |
@@ -114,8 +114,9 @@ open. Back goes up one page, but every boost picked leaves two more pages to go 
 | Auto-open | `autostart.off` (off) | at once |
 
 The tick is how the setting really is: if its file cannot be written or removed, the setting and its tick stay as they
-were (the boost goes back to the one in the file) and the line under the rows says "Not saved". If auto-open cannot run,
-its row says why: "Auto-open (crash)", "(noHMI)", "(noUSB)" or "(pause)"; after a crash and while paused its tick is off.
+were (the boost goes back to the one in the file) and the line under the rows, on either page, says "Not saved". If
+auto-open cannot run, its row says why: "Auto-open (crash)", "(noHMI)", "(noUSB)" or "(pause)"; after a crash and while
+paused its tick is off.
 Auto-open is the same switch as **Auto-open** in the install menu's **Config**. Everything else is set from the stick
 (the install menu or `CPLSET/`). A stick installed later also sets these three: `autostart.off` and `media_gain_db.txt`
 as the stick has them, `logs.on` only when the stick has it.

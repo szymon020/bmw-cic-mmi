@@ -4976,10 +4976,11 @@ static int ao_set(int on) {
     clog("Auto-open off");
     return 1;
 }
-/* ---------------- Settings button and its pages (CPPlugin.xml 520..527, 550..565, 600..615) ---------------- */
+/* ---------------- Settings button and its pages (CPPlugin.xml 520..527, 550..565, 600..616) ---------------- */
 /* Main page: Settings (action 520) opens page 600: Volume boost (523) with its value, Logging (521) and Auto-open
  * (522), one press on or off, and a note that is only there when a change could not be saved. Volume boost opens page
- * 610 (524..527: off, 3, 6, 9 dB); a choice there goes back to page 600. Pages are opened with their actionEvent
+ * 610 (524..527: off, 3, 6, 9 dB, and the same note); it stays open after a choice, and Back shows page 600 with the
+ * new value: set_send fills in both pages, HmiMain asks for nothing on Back. Pages are opened with their actionEvent
  * (triggerEvent, as page 410 is). Logging and Auto-open are BMW's checkboxes, the boosts its radiobuttons: model is a
  * raBoolModel, the tick, textModel the text. HmiMain does not move the tick on a press, it only shows the model, so
  * the tick is what this code last sent: how the setting really is. A page's title is its hmiState's textModel; its
@@ -4987,7 +4988,7 @@ static int ao_set(int on) {
  * written by gain_writer, a thread of its own, so a sleeping HDD does not hold up a try by ear. */
 enum {
     SET_GAIN_N = 4, SET_ACTIONS = 4 + SET_GAIN_N,
-    SET_M_TITLE = 550, SET_M_LOGS = 551, SET_M_AUTO = 552, SET_M_NOTE = 553, SET_M_GAIN = 554,   /* page 600 */
+    SET_M_TITLE = 550, SET_M_LOGS = 551, SET_M_AUTO = 552, SET_M_NOTE = 553, SET_M_GAIN = 554,   /* page 600; 553 also 610 */
     SET_M_GAIN_TITLE = 555, SET_M_GAIN_N = 556,                                /* page 610: its title, 556..559 */
     SET_T_LOGS = 560, SET_T_AUTO = 561, SET_T_GAIN_N = 562,                    /* ticks; 562..565 */
     SET_EV_PAGE = 650, SET_EV_GAIN = 651
@@ -5134,13 +5135,16 @@ static int set_action(void* app, int i) {
     }
     if (!g_set_shown) return 0;   /* a row or choice of a page CPPlugin's 520 never filled in */
     if (i == 1) return 1;         /* then hmi_on_logs */
-    if (i == 3) { host_trigger(app, SET_EV_GAIN); return 0; }
+    if (i == 3) {
+        if (g_set_failed) { g_set_failed = 0; set_show(app); }   /* a row's note does not belong on the boost page */
+        host_trigger(app, SET_EV_GAIN);
+        return 0;
+    }
     if (i > 3) {
         int db = 3 * (i - 4);
         if (db != g_set_gain) { clog_val("settings: volume boost dB", db); gain_set(db); }
         else g_set_failed = 0;
         set_show(app);
-        host_trigger(app, SET_EV_PAGE);
         return 0;
     }
     g_set_failed = !ao_set(!g_set_auto);
