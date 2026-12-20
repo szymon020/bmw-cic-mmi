@@ -105,7 +105,7 @@ The CarPlay page has three buttons, Connect, Disconnect and **Settings**, then a
 ("Waiting" while there is nothing else to say). Settings opens a page with three rows. Volume boost shows its value;
 pushing it opens a page with Off, +3, +6 and +9 dB, BMW's own tick on the current one, and pushing one picks it and goes
 back to the list. Logging and Auto-open have BMW's own checkbox: pushing one switches it on or off, and the list stays
-open. Back goes up one page; right after a boost was picked it goes to the boost page first:
+open. Back goes up one page, but every boost picked leaves two more pages to go back through (the boost page and the list):
 
 | Row | File in `/mnt/hbdebug/cpl` | Takes effect |
 | --- | --- | --- |
