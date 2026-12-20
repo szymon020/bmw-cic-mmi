@@ -284,6 +284,7 @@ static void ui_send(void* a, unsigned m, const char* v, int remember) {
     g_host.ui(a, m, out);
 }
 static void ui(void* a, unsigned m, const char* v) { ui_send(a, m, v, 1); }
+static inline int host_tick(void* a, unsigned m, int on) { return a && g_host.tick && g_host.tick(a, m, on); }
 static inline void host_trigger(void* a, unsigned e) { if (a && g_host.trigger_event) g_host.trigger_event(a, e); }
 static inline void location_activate(void* a) { if (a && g_host.location_activate) g_host.location_activate(a); }
 static int spawn(void* (*fn)(void*)) {
@@ -4975,31 +4976,33 @@ static int ao_set(int on) {
     clog("Auto-open off");
     return 1;
 }
-/* ---------------- Settings button and its pages (CPPlugin.xml 520..527, 550..559, 600..615) ---------------- */
+/* ---------------- Settings button and its pages (CPPlugin.xml 520..527, 550..565, 600..615) ---------------- */
 /* Main page: Settings (action 520) opens page 600: Volume boost (523) with its value, Logging (521) and Auto-open
  * (522), one press on or off, and a note that is only there when a change could not be saved. Volume boost opens page
  * 610 (524..527: off, 3, 6, 9 dB); a choice there goes back to page 600. Pages are opened with their actionEvent
- * (triggerEvent, as page 410 is). A row that is on and the boost in use start with a bullet, which shows how
- * the setting really is. Only hmiState, button, label and raDataModel are used, as on the main page. A page's title is
- * its hmiState's textModel; its text= is the English one. Runs on the HMI thread (CPPlugin.so's onSetting). The boost acts at once; its file is
+ * (triggerEvent, as page 410 is). Logging and Auto-open are BMW's checkboxes, the boosts its radiobuttons: model is a
+ * raBoolModel, the tick, textModel the text. HmiMain does not move the tick on a press, it only shows the model, so
+ * the tick is what this code last sent: how the setting really is. A page's title is its hmiState's textModel; its
+ * text= is the English one. Runs on the HMI thread (CPPlugin.so's onSetting). The boost acts at once; its file is
  * written by gain_writer, a thread of its own, so a sleeping HDD does not hold up a try by ear. */
 enum {
     SET_GAIN_N = 4, SET_ACTIONS = 4 + SET_GAIN_N,
     SET_M_TITLE = 550, SET_M_LOGS = 551, SET_M_AUTO = 552, SET_M_NOTE = 553, SET_M_GAIN = 554,   /* page 600 */
     SET_M_GAIN_TITLE = 555, SET_M_GAIN_N = 556,                                /* page 610: its title, 556..559 */
+    SET_T_LOGS = 560, SET_T_AUTO = 561, SET_T_GAIN_N = 562,                    /* ticks; 562..565 */
     SET_EV_PAGE = 650, SET_EV_GAIN = 651
 };
 static volatile int g_set_gain = 0;      /* the boost, dB */
-static volatile int g_set_auto = 0;      /* auto-open's row: on */
+static volatile int g_set_auto = 0;      /* auto-open's tick */
 static volatile int g_set_failed = 0;    /* the last change could not be saved */
 static volatile int g_set_shown = 0;     /* the pages have been filled in once */
 static unsigned long g_set_mtx[16];
 static volatile int g_set_mtx_ready = 0;
 static int g_gain_want = -1, g_gain_busy = 0;   /* under g_set_mtx: the boost waiting for gain_writer, -1 none; it runs */
 
-/* The marker of what is on or chosen (U+2022 bullet) at the start of a row's text b. */
-static unsigned set_mark(int on, char* b, unsigned cap) {
-    return on ? put_cap(b, 0, cap, "\xe2\x80\xa2 ") : 0;
+/* A row's tick; b: the start of its text, a '*' if HmiMain cannot be told the tick. */
+static unsigned set_tick(void* app, unsigned model, int on, char* b, unsigned cap) {
+    return host_tick(app, model, on) || !on ? 0 : put_cap(b, 0, cap, "* ");
 }
 /* Why auto-open does not run though it is on, or is off without being set to: after its name. */
 static unsigned set_auto_why(char* b, unsigned n, unsigned cap) {
@@ -5028,14 +5031,14 @@ static void set_send(void* app) {
     b[set_gain_put(b, n, sizeof b, gain)] = 0;
     ui(app, SET_M_GAIN, b);
     for (int i = 0; i < SET_GAIN_N; ++i) {
-        n = set_mark(gain == 3 * i, b, sizeof b);
+        n = set_tick(app, SET_T_GAIN_N + i, gain == 3 * i, b, sizeof b);
         b[set_gain_put(b, n, sizeof b, 3 * i)] = 0;
         ui(app, SET_M_GAIN_N + i, b);
     }
-    n = set_mark(g_logs, b, sizeof b);
+    n = set_tick(app, SET_T_LOGS, g_logs, b, sizeof b);
     b[cpl_set_put(b, n, sizeof b, CPL_S_LOGS, g_lang)] = 0;
     ui(app, SET_M_LOGS, b);
-    n = set_mark(g_set_auto, b, sizeof b);
+    n = set_tick(app, SET_T_AUTO, g_set_auto, b, sizeof b);
     n = cpl_set_put(b, n, sizeof b, CPL_S_AUTO, g_lang);
     b[set_auto_why(b, n, sizeof b)] = 0;
     ui(app, SET_M_AUTO, b);

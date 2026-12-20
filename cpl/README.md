@@ -103,9 +103,9 @@ If `CHmiApplicationManager` cannot be resolved at runtime, `menu` and any `cic_h
 
 The CarPlay page has three buttons, Connect, Disconnect and **Settings**, then a blank line and the status line
 ("Waiting" while there is nothing else to say). Settings opens a page with three rows. Volume boost shows its value;
-pushing it opens a page with Off, +3, +6 and +9 dB, the current one marked (•), and pushing one picks it and goes back
-to the list. Logging and Auto-open are marked (•) while on: pushing one switches it on or off, and the list stays open.
-Back goes up one page; right after a boost was picked it goes to the boost page first:
+pushing it opens a page with Off, +3, +6 and +9 dB, BMW's own tick on the current one, and pushing one picks it and goes
+back to the list. Logging and Auto-open have BMW's own checkbox: pushing one switches it on or off, and the list stays
+open. Back goes up one page; right after a boost was picked it goes to the boost page first:
 
 | Row | File in `/mnt/hbdebug/cpl` | Takes effect |
 | --- | --- | --- |
@@ -113,17 +113,19 @@ Back goes up one page; right after a boost was picked it goes to the boost page 
 | Logging | `logs.on` (on) | `plugin.log` at once, the session's logs (`cicplay.log` and the rest) from the next Connect |
 | Auto-open | `autostart.off` (off) | at once |
 
-The mark is how the setting really is: if its file cannot be written or removed, the setting and its mark stay as they
+The tick is how the setting really is: if its file cannot be written or removed, the setting and its tick stay as they
 were (the boost goes back to the one in the file) and the line under the rows says "Not saved". If auto-open cannot run,
-its row says why: "Auto-open (crash)", "(noHMI)", "(noUSB)" or "(pause)"; after a crash and while paused it has no mark.
+its row says why: "Auto-open (crash)", "(noHMI)", "(noUSB)" or "(pause)"; after a crash and while paused its tick is off.
 Auto-open is the same switch as **Auto-open** in the install menu's **Config**. Everything else is set from the stick
 (the install menu or `CPLSET/`). A stick installed later also sets these three: `autostart.off` and `media_gain_db.txt`
 as the stick has them, `logs.on` only when the stick has it.
 
-The pages are plain RHMI states with buttons and labels, like the main page, opened with their actionEvent. Each page's
-title is its hmiState's `textModel` (BMW's RHMI attribute for a state's title, so it can be translated), with the
-English title in `text`. The texts come from libcicplay.so, which the Settings button loads as Connect does. The boost
-is used at once and its file written by a thread of its own (temporary file, then rename).
+The pages are plain RHMI states. Logging and Auto-open are `checkbox` components, the boosts `radiobutton`: `model` is a
+`raBoolModel` (the tick, sent with `PluginApp::updateModel(unsigned, bool)`), `textModel` the text. HmiMain does not move
+the tick when a row is pushed, it only shows the model. A page's title is its hmiState's `textModel`, so it can be
+translated, with the English title in `text`. The texts and ticks come from libcicplay.so, which the Settings button loads
+as Connect does; should HmiMain lack that `updateModel`, a row that is on has a `*` before its name. The boost is used at
+once and its file written by a thread of its own (temporary file, then rename).
 
 ### Volume boost
 

@@ -35,6 +35,12 @@
       <raDataModel id="557" />
       <raDataModel id="558" />
       <raDataModel id="559" />
+      <raBoolModel id="560" value="FALSE" />
+      <raBoolModel id="561" value="FALSE" />
+      <raBoolModel id="562" value="FALSE" />
+      <raBoolModel id="563" value="FALSE" />
+      <raBoolModel id="564" value="FALSE" />
+      <raBoolModel id="565" value="FALSE" />
       <raDataRequestModel id="430" modelType="vehicle.location" />
       <raDataRequestModel id="431" modelType="mmi.language" />
     </models>
@@ -51,17 +57,17 @@
       <hmiState id="600" text="Settings" textModel="550">
         <components>
           <button id="601" action="523" text="" model="554" />
-          <button id="602" action="521" text="" model="551" />
-          <button id="603" action="522" text="" model="552" />
+          <checkbox id="602" action="521" model="560" textModel="551" />
+          <checkbox id="603" action="522" model="561" textModel="552" />
           <label id="604" text="" model="553" />
         </components>
       </hmiState>
       <hmiState id="610" text="Volume boost" textModel="555">
         <components>
-          <button id="612" action="524" text="" model="556" />
-          <button id="613" action="525" text="" model="557" />
-          <button id="614" action="526" text="" model="558" />
-          <button id="615" action="527" text="" model="559" />
+          <radiobutton id="612" action="524" model="562" textModel="556" />
+          <radiobutton id="613" action="525" model="563" textModel="557" />
+          <radiobutton id="614" action="526" model="564" textModel="558" />
+          <radiobutton id="615" action="527" model="565" textModel="559" />
         </components>
       </hmiState>
       <terminalUI id="410" action="411" text="Apple CarPlay">
