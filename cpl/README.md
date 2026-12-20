@@ -96,16 +96,18 @@ If `CHmiApplicationManager` cannot be resolved at runtime, `menu` and any `cic_h
 
 The CarPlay page follows the language set on the CIC: the button labels, the settings line under them and the status
 line are shown in English, German, French, Italian, Spanish, Dutch, Portuguese or Polish (any other language: English).
-CPPlugin.so reads the CIC's RHMI data model `mmi.language` the same way it reads `vehicle.location`, so no HmiMain
-addresses are involved and every supported build gets it; a language change shows up while the page is open. It asks for
-the value when the page opens and on Connect, until the CIC has sent it once. Texts go to the CIC as UTF-16, so accents
-and Polish letters come out right (should HmiMain lack the functions for that, as Latin-1, with the Polish letters
-written without their accents).
+CPPlugin.so looks once a second, and when the page opens, at which language HmiMain shows its own menus in, so a
+language that is known late or changed shows up while the page is open. It finds this through HmiMain's exported symbols
+(`TextDatabaseSubsystem::m_pInstance` and the vtables of the objects behind it), not by address, and checks the objects'
+classes before reading; the layout behind them was checked on B1107-501-1123S only. If it is not found,
+CPPlugin.so uses the RHMI data model `mmi.language`, read like `vehicle.location` and asked for when the page opens and on
+Connect until the CIC has sent it once. Texts go to the CIC as UTF-16, so accents and Polish letters come out right
+(should HmiMain lack the functions for that, as Latin-1, with the Polish letters written without their accents).
 
 The English texts are in `src/cic/cpl_messages.h`, their translations in `src/cic/cpl_i18n.h`. CPPlugin.so (NOR flash)
 holds only the button labels and the settings words; every other text is translated by libcicplay.so, so a status
 shown before libcicplay.so is loaded (for example "Corrupt Install") stays English. `plugin.log` is always English and
-records the CIC's language number (`mmi.language=`).
+records both language numbers and every request, answer and page update.
 
 ## Android Auto on the same CIC
 

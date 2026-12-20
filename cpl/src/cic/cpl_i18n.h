@@ -1,9 +1,9 @@
 /* Page texts in the CIC's own language.
  *
- * Where the language comes from: CPPlugin.xml declares the RHMI request model
- * 431 of type mmi.language, and CPPlugin.cpp reads it the same way it reads
- * vehicle.location (model 430). The CIC sends its language as a number;
- * cpl_lang_from_cic() turns it into one of the CPL_LANG_* columns below.
+ * Where the language comes from: CPPlugin.cpp reads which one HmiMain shows its
+ * own menus in, or asks the RHMI request model 431 of type mmi.language
+ * (CPPlugin.xml) if it cannot. Both give the same numbers; cpl_lang_from_cic()
+ * turns one into one of the CPL_LANG_* columns below.
  *
  Code and plugin.log keep using the English of cpl_messages.h; a text is
  * only swapped when it goes to the page. Two groups: the button labels and
@@ -24,12 +24,12 @@ enum {
     CPL_LANG_NL, CPL_LANG_PT, CPL_LANG_PL, CPL_LANGS
 };
 
-/* mmi.language number -> column. Mapped are 1 de, 2 and 3 en, 4 es, 5 it,
- * 6 fr, 7 nl, 17 pt, 18 pl; every other number is shown in English. */
+/* The CIC's language number -> column. Mapped are 1 de, 2 and 3 en, 4 es, 5 it,
+ * 6 fr, 7 and 8 nl, 17 pt, 18 pl; every other number is shown in English. */
 static int cpl_lang_from_cic(int cic) {
     static const unsigned char kByCic[19] = {
         CPL_LANG_EN, CPL_LANG_DE, CPL_LANG_EN, CPL_LANG_EN, CPL_LANG_ES, CPL_LANG_IT, CPL_LANG_FR, CPL_LANG_NL,
-        CPL_LANG_EN, CPL_LANG_EN, CPL_LANG_EN, CPL_LANG_EN, CPL_LANG_EN, CPL_LANG_EN, CPL_LANG_EN, CPL_LANG_EN,
+        CPL_LANG_NL, CPL_LANG_EN, CPL_LANG_EN, CPL_LANG_EN, CPL_LANG_EN, CPL_LANG_EN, CPL_LANG_EN, CPL_LANG_EN,
         CPL_LANG_EN, CPL_LANG_PT, CPL_LANG_PL
     };
     return cic >= 0 && cic < (int)sizeof kByCic ? kByCic[cic] : CPL_LANG_EN;
