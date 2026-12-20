@@ -119,21 +119,23 @@ the stick has it.
 
 The page is a plain RHMI state. Its rows are `checkbox` components: `model` is a `raBoolModel` (the tick, sent with
 `PluginApp::updateModel(unsigned, bool)`), `textModel` the text. HmiMain does not move the tick when a row is pushed, it
-only shows the model. The page's title is its hmiState's `textModel`, so it can be translated, with the English title in
+only shows the model. The blank line and the "Not saved" line are labels with property 2 (selectable) off, as in BMW's own
+pages, so the knob passes over them. The page's title is its hmiState's `textModel`, so it can be translated, with the English title in
 `text`. The texts and ticks come from libcicplay.so, which the Settings button loads as Connect does; should HmiMain lack
 that `updateModel`, a row that is on has a `*` before its name.
 
 ## Languages
 
 The CarPlay page follows the language set on the CIC: the button labels, the settings page with its title and the
-status line are shown in English, German, French, Italian, Spanish, Dutch, Portuguese or Polish (any other language: English).
+status line are shown in English, German, French, Italian, Spanish, Dutch, Portuguese or Polish (any other language:
+English).
 CPPlugin.so looks once a second, and when the page opens, at which language HmiMain shows its own menus in, so a
 language that is known late or changed shows up while the page is open. It finds this through HmiMain's exported symbols
 (`TextDatabaseSubsystem::m_pInstance` and the vtables of the objects behind it), not by address, and checks the objects'
 classes before reading; the layout behind them was checked on B1107-501-1123S only. If it is not found,
 CPPlugin.so uses the RHMI data model `mmi.language`, read like `vehicle.location` and asked for when the page opens, on
-Connect and on Settings and its rows until the CIC has sent it once. Texts go to the CIC as UTF-16, so accents and Polish letters come out right
-(should HmiMain lack the functions for that, as Latin-1, with the Polish letters written without their accents).
+Connect and on Settings and its rows until the CIC has sent it once. Texts go to the CIC as UTF-16, so accents and
+Polish letters come out right (should HmiMain lack the functions for that, as Latin-1, with the Polish letters written without their accents).
 
 The English texts are in `src/cic/cpl_messages.h`, their translations in `src/cic/cpl_i18n.h`. CPPlugin.so (NOR flash)
 holds only the button labels and the idle status "Waiting"; every other text is translated by libcicplay.so, so a status

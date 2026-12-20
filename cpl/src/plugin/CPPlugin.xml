@@ -34,7 +34,9 @@
           <button id="21" action="381" text="Connect" model="440" />
           <button id="22" action="387" text="Disconnect" model="441" />
           <button id="28" action="520" text="Settings" model="442" />
-          <label id="27" text="" model="386" />
+          <label id="27" text="" model="386">
+            <properties><property id="2" value="false" /></properties>
+          </label>
           <label id="23" text="" model="382" />
         </components>
       </hmiState>
@@ -42,7 +44,9 @@
         <components>
           <checkbox id="602" action="521" model="560" textModel="551" />
           <checkbox id="603" action="522" model="561" textModel="552" />
-          <label id="604" text="" model="553" />
+          <label id="604" text="" model="553">
+            <properties><property id="2" value="false" /></properties>
+          </label>
         </components>
       </hmiState>
       <terminalUI id="410" action="411" text="Apple CarPlay">
