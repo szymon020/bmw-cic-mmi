@@ -23,6 +23,8 @@
       <raDataModel id="551" />
       <raDataModel id="552" />
       <raDataModel id="553" />
+      <raBoolModel id="560" value="FALSE" />
+      <raBoolModel id="561" value="FALSE" />
       <raDataRequestModel id="430" modelType="vehicle.location" />
       <raDataRequestModel id="431" modelType="mmi.language" />
     </models>
@@ -38,8 +40,8 @@
       </hmiState>
       <hmiState id="600" text="Settings" textModel="550">
         <components>
-          <button id="602" action="521" text="" model="551" />
-          <button id="603" action="522" text="" model="552" />
+          <checkbox id="602" action="521" model="560" textModel="551" />
+          <checkbox id="603" action="522" model="561" textModel="552" />
           <label id="604" text="" model="553" />
         </components>
       </hmiState>
