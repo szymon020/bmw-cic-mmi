@@ -262,8 +262,8 @@ static int sh_tick(void* a, unsigned m, int on) {
 }
 
 /* ---------------- page language (cpl_i18n.h) ---------------- */
-static volatile int sh_lang = CPL_LANG_EN;   /* column, from the CIC's mmi.language */
-static int sh_cic_lang = 0;                  /* the mmi.language number, 0 until one is read */
+static volatile int sh_lang = CPL_LANG_EN;   /* column, from sh_cic_lang */
+static volatile int sh_cic_lang = 0;         /* the CIC's language number, 0 until one is read */
 static void sh_buttons(void* a) {
     for (int i = 0; i < 3; ++i) {   /* CPL_W_BTN_CONNECT.. in model order */
         char b[64];
@@ -554,16 +554,66 @@ static bool onTuiVideoParcel(void*, const bmw::Parcel& p) {
     return false;
 }
 
-/* ---------------- mmi.language (RHMI request model 431) ---------------- */
-/* Registered and read like vehicle.location (onLocation). Asked for when the page opens, on Connect (also auto-open's)
- * and on the settings buttons, until a number has come; the CIC then sends it again whenever the language is changed. */
+/* ---------------- the CIC's language ---------------- */
+/* Two sources, with the same numbers. First what HmiMain shows its own menus in, read from its text database
+ * (sh_lang_menus). If that cannot be found, the RHMI request model 431 (mmi.language), registered and read like
+ * vehicle.location: its answer can be late or never come, and it is asked for from the page only. Both are logged. */
+static unsigned long* const* sh_textdb = 0;   /* HmiMain's TextDatabaseSubsystem::m_pInstance */
+static unsigned long sh_textdb_vptr[3];       /* vptrs: the subsystem, and the two classes its database can be */
+static int sh_menu_lang = 0;                   /* the last number read there, 0 none yet */
+static int sh_lang_seen = 0;                  /* the last number mmi.language gave, 0 none yet */
+static int sh_lang_tries = 0;                 /* how often mmi.language was asked for */
+static void sh_textdb_init(void* self) {
+    static const char* const kVtable[3] = {"_ZTV21TextDatabaseSubsystem", "_ZTV16CHmiTextDatabase", "_ZTV19CHmiZipTextDatabase"};
+    for (int i = 0; i < 3; ++i) {
+        unsigned long v = (unsigned long)dlsym(self, kVtable[i]);
+        if (!v) return;
+        sh_textdb_vptr[i] = v + 8;
+    }
+    sh_textdb = (unsigned long* const*)dlsym(self, "_ZN21TextDatabaseSubsystem11m_pInstanceE");
+}
+/* The language number of HmiMain's menu texts: subsystem {vptr, database}, database {vptr, language byte}. 0 if an
+ * object is not there (yet) or is not of the class expected. */
+static int sh_lang_menus() {
+    const unsigned long* s = sh_textdb ? *(unsigned long* const volatile*)sh_textdb : 0;
+    if (!s || ((unsigned long)s & 3) || s[0] != sh_textdb_vptr[0]) return 0;
+    const unsigned long* db = (const unsigned long*)s[1];
+    if (!db || ((unsigned long)db & 3) || (db[0] != sh_textdb_vptr[1] && db[0] != sh_textdb_vptr[2])) return 0;
+    int n = *((const volatile unsigned char*)db + 4);
+    return n == 0xff ? 0 : n;
+}
+static void sh_lang_set(void* app, int cic) {
+    sh_cic_lang = cic;
+    sh_lang = cpl_lang_from_cic(cic);
+    sh_clog_val("page language (0 en, 1 de, 2 fr, 3 it, 4 es, 5 nl, 6 pt, 7 pl)", sh_lang);
+    if (!app) return;
+    sh_buttons(app);
+    if (!sh_hmi) sh_status_pre(app);
+    else if (sh_hmi_lang) sh_hmi_lang(cic);   /* libcicplay re-sends the settings pages and the newest status */
+    sh_clog_val("page texts sent again, UTF-16", sh_wide_ok);
+}
+/* Any thread: every second (lang_thread), when the page opens and on an mmi.language answer. A number read too early
+ * or out of date is put right a second later. */
+static void sh_lang_sync(void* app) {
+    int n = sh_lang_menus();
+    if (n && n != sh_menu_lang) { sh_menu_lang = n; sh_clog_val("language of the CIC's menus", n); }
+    if (!n && !sh_menu_lang) n = sh_lang_seen;
+    if (n && n != sh_cic_lang) sh_lang_set(app, n);
+}
+static void* lang_thread(void*) {
+    while (!g_ao_quit) {
+        sh_lang_sync(sh_app);
+        sleep(1);
+    }
+    return 0;
+}
+
 typedef bool (*ReadU32)(const bmw::Parcel*, unsigned*);
 static ReadU32 sh_read_u32 = 0;
 static int sh_lang_model = 0;   /* 1 handler added */
 /* The number in an update: readUInt32 first; if that is missing or gives nothing, the update read as text (as
  * vehicle.location is) with the number in decimal digits. */
 static bool onLanguage(void* obj, const bmw::Parcel& parcel) {
-    static int logged_unreadable = 0;
     unsigned cic = 0;
     if (!sh_read_u32 || !sh_read_u32(&parcel, &cic) || !cic) {
         char t[8];
@@ -571,42 +621,34 @@ static bool onLanguage(void* obj, const bmw::Parcel& parcel) {
         if (g_vd.ok && sh_parcel_text(parcel, t, sizeof t))
             for (const char* d = t; *d >= '0' && *d <= '9'; ++d) cic = cic * 10 + (unsigned)(*d - '0');
     }
-    if (!cic) {
-        if (!logged_unreadable) { logged_unreadable = 1; sh_clog("mmi.language unreadable"); }
-        return true;
-    }
-    if ((int)cic == sh_cic_lang) return true;
-    sh_cic_lang = (int)cic;
-    sh_lang = cpl_lang_from_cic((int)cic);
-    sh_clog_val("mmi.language", (int)cic);
-    sh_clog_val("page language (0 en, 1 de, 2 fr, 3 it, 4 es, 5 nl, 6 pt, 7 pl)", sh_lang);
-    if (!obj) return true;
-    sh_buttons(obj);
-    if (!sh_hmi) sh_status_pre(obj);
-    else if (sh_hmi_lang) sh_hmi_lang((int)cic);   /* libcicplay re-sends the settings pages and the newest status */
-    sh_clog_val("page texts sent again, UTF-16", sh_wide_ok);
+    sh_clog_val("mmi.language answer (0 = unreadable)", (int)cic);
+    if (cic) sh_lang_seen = (int)cic;
+    sh_lang_sync(obj);
     return true;
 }
 /* HMI thread. A request can go unanswered (at CIC start the page may open before HmiMain has the value), so it is made
  * again, at least 2 s later and 12 times at most. The first is repeated as it is; from the third on the model is
  * switched off first, in case HmiMain ignores a request for one that is on. Never once a number has come. */
 static void sh_language_request(void* app) {
-    static int tries = 0;
     static long last_ms = 0;
-    if (!sh_lang_model || sh_cic_lang || !app || tries >= 12) return;
+    if (!sh_lang_model || sh_lang_seen || !app || sh_lang_tries >= 12) return;
     long now = sh_mono_ms();
-    if (tries && (unsigned long)(now - last_ms) < 2000UL) return;
+    if (sh_lang_tries && (unsigned long)(now - last_ms) < 2000UL) return;
     last_ms = now;
-    ++tries;
-    sh_clog_val("mmi.language: none yet, asked for, try", tries);
+    ++sh_lang_tries;
+    sh_clog_val("mmi.language: none yet, asked for, try", sh_lang_tries);
     bmw::PluginApp* a = static_cast<bmw::PluginApp*>(app);
-    if (tries > 2) g_vd.activate(a, DATA_LANGUAGE, false);
+    if (sh_lang_tries > 2) g_vd.activate(a, DATA_LANGUAGE, false);
     g_vd.activate(a, DATA_LANGUAGE, true);
 }
 
 static void sh_page_open(void* obj) {
     sh_language_request(obj);
-    sh_clog_val("page opened, in language", sh_lang);
+    sh_lang_sync(obj);
+    /* repeated here because logging may have been switched on after the lines above were due */
+    sh_clog_val("page opened: language of the CIC's menus (0 = not found)", sh_menu_lang);
+    sh_clog_val("page opened: mmi.language (0 = no answer)", sh_lang_seen);
+    sh_clog_val("page opened: buttons sent in language", sh_lang);
     sh_buttons(obj);
     if (sh_hmi) sh_hmi->on_page_open(obj); else sh_status_pre(obj);
 }
@@ -698,6 +740,7 @@ static void location_init(bmw::PluginApp* app) {
         g_vd.c_str = (WStringCStr)dlsym(self, "_ZNK3bmw11BasicStringItE5c_strEv");
         sh_read_u32 = (ReadU32)dlsym(self, "_ZNK3bmw6Parcel10readUInt32ERj");
         sh_wide_init(self);
+        sh_textdb_init(self);
     }
     if (addh && g_vd.activate && g_vd.read && g_vd.ctor && g_vd.dtor && g_vd.c_str) {
         Handler h; h.object = app; h.stub = &onLocation;
@@ -709,7 +752,7 @@ static void location_init(bmw::PluginApp* app) {
         addh(app, DATA_LANGUAGE, h);
         sh_lang_model = 1;
     }
-    sh_clog_val("GPS, mmi.language, UTF-16, ticks", g_vd.ok * 1000 + sh_lang_model * 100 + sh_wide_ok * 10 + (sh_tick_update != 0));
+    sh_clog_val("GPS, mmi.language, UTF-16, menu texts", g_vd.ok * 1000 + sh_lang_model * 100 + sh_wide_ok * 10 + (sh_textdb != 0));
 }
 
 /* ---------------- HmiMain's voice-key handler, remembered before another plugin hooks it ---------------- */
@@ -919,7 +962,8 @@ extern "C" void* cpl_create(bmw::IDispatcher& dispatcher, const char* name,
     sh_app = app;
     capture_hmi_pu();
     g_ao_quit = 0;
-    sh_spawn(&ao_thread);     /* asks for io-usb early (Auto-open on), runs nosvs_apply(), then waits */
+    sh_spawn(&lang_thread);
+    sh_spawn(&ao_thread);     /* runs nosvs_apply(), then sleeps CPL_AUTO_DELAY_S */
     return app;
 }
 

@@ -50,7 +50,9 @@
           <button id="21" action="381" text="Connect" model="440" />
           <button id="22" action="387" text="Disconnect" model="441" />
           <button id="28" action="520" text="Settings" model="442" />
-          <label id="27" text="" model="386" />
+          <label id="27" text="" model="386">
+            <properties><property id="2" value="false" /></properties>
+          </label>
           <label id="23" text="" model="382" />
         </components>
       </hmiState>
@@ -59,7 +61,9 @@
           <button id="601" action="523" text="" model="554" />
           <checkbox id="602" action="521" model="560" textModel="551" />
           <checkbox id="603" action="522" model="561" textModel="552" />
-          <label id="604" text="" model="553" />
+          <label id="604" text="" model="553">
+            <properties><property id="2" value="false" /></properties>
+          </label>
         </components>
       </hmiState>
       <hmiState id="610" text="Volume boost" textModel="555">
@@ -68,7 +72,9 @@
           <radiobutton id="613" action="525" model="563" textModel="557" />
           <radiobutton id="614" action="526" model="564" textModel="558" />
           <radiobutton id="615" action="527" model="565" textModel="559" />
-          <label id="616" text="" model="553" />
+          <label id="616" text="" model="553">
+            <properties><property id="2" value="false" /></properties>
+          </label>
         </components>
       </hmiState>
       <terminalUI id="410" action="411" text="Apple CarPlay">

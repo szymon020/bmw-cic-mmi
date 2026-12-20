@@ -121,46 +121,30 @@ Auto-open is the same switch as **Auto-open** in the install menu's **Config**. 
 (the install menu or `CPLSET/`). A stick installed later also sets these three: `autostart.off` and `media_gain_db.txt`
 as the stick has them, `logs.on` only when the stick has it.
 
-The pages are plain RHMI states. Logging and Auto-open are `checkbox` components, the boosts `radiobutton`: `model` is a
-`raBoolModel` (the tick, sent with `PluginApp::updateModel(unsigned, bool)`), `textModel` the text. HmiMain does not move
-the tick when a row is pushed, it only shows the model. A page's title is its hmiState's `textModel`, so it can be
-translated, with the English title in `text`. The texts and ticks come from libcicplay.so, which the Settings button loads
-as Connect does; should HmiMain lack that `updateModel`, a row that is on has a `*` before its name. The boost is used at
-once and its file written by a thread of its own (temporary file, then rename).
-
-### Volume boost
-
-CarPlay's music goes to the CIC at the level the phone sends it (digital full scale stays full scale), but the CIC can
-play it quieter than its own Bluetooth audio at the same volume setting. The boost makes the music louder before it goes
-to the CIC, with a peak limiter (1.75 ms look-ahead, both channels together) so that nothing clips. Off is the default
-and leaves the samples as they are. Quiet music gets the full 3, 6 or 9 dB; music that is already mastered loud has no
-room left and gets less (a typical loud master about 2, 3.5 and 4 dB). Only music and other media are boosted, never
-calls, Siri or navigation prompts, and while a prompt plays the boost is off. If the file holds anything but `3`, `6` or
-`9`, the boost is off.
-
-Over Wi-Fi the DSP normally decodes the music itself, where it cannot be boosted. While a boost is set, libcicplay
-decodes it on the CIC's processor instead, as it does the streams the DSP does not take. Setting a boost while such
-music plays makes a short gap; after switching it off, the DSP decodes again from the next time the phone starts its
-music stream.
-
-CarPlay plays as the CIC's AUX input. Where the CIC's menu has a volume for the AUX input (CD/Multimedia, External
-devices, AUX front, Volume), it may act on CarPlay as well (not tested) and would cost no dynamics. With `logs.on`, the
-`STAT` lines of libcicplay's log show the music's peak before the boost (of 32767) and the gain in use.
+The page is a plain RHMI state. Its rows are `checkbox` components: `model` is a `raBoolModel` (the tick, sent with
+`PluginApp::updateModel(unsigned, bool)`), `textModel` the text. HmiMain does not move the tick when a row is pushed, it
+only shows the model. The blank line and the "Not saved" line are labels with property 2 (selectable) off, as in BMW's own
+pages, so the knob passes over them. The page's title is its hmiState's `textModel`, so it can be translated, with the English title in
+`text`. The texts and ticks come from libcicplay.so, which the Settings button loads as Connect does; should HmiMain lack
+that `updateModel`, a row that is on has a `*` before its name.
 
 ## Languages
 
 The CarPlay page follows the language set on the CIC: the button labels, the settings pages with their titles and the
 status line are shown in English, German, French, Italian, Spanish, Dutch, Portuguese or Polish (any other language:
-English). CPPlugin.so reads the CIC's RHMI data model `mmi.language` the same way it reads `vehicle.location`, so no
-HmiMain addresses are involved and every supported build gets it; a language change shows up while the page is open. It
-asks for the value when the page opens, on Connect and on the settings buttons, until the CIC has sent it once. Texts go
-to the CIC as UTF-16, so accents and Polish letters come out right (should HmiMain lack the functions for that, as
-Latin-1, with the Polish letters written without their accents).
+English).
+CPPlugin.so looks once a second, and when the page opens, at which language HmiMain shows its own menus in, so a
+language that is known late or changed shows up while the page is open. It finds this through HmiMain's exported symbols
+(`TextDatabaseSubsystem::m_pInstance` and the vtables of the objects behind it), not by address, and checks the objects'
+classes before reading; the layout behind them was checked on B1107-501-1123S only. If it is not found,
+CPPlugin.so uses the RHMI data model `mmi.language`, read like `vehicle.location` and asked for when the page opens, on
+Connect and on Settings and its rows until the CIC has sent it once. Texts go to the CIC as UTF-16, so accents and
+Polish letters come out right (should HmiMain lack the functions for that, as Latin-1, with the Polish letters written without their accents).
 
 The English texts are in `src/cic/cpl_messages.h`, their translations in `src/cic/cpl_i18n.h`. CPPlugin.so (NOR flash)
 holds only the button labels and the idle status "Waiting"; every other text is translated by libcicplay.so, so a status
 shown before libcicplay.so is loaded (for example "Corrupt Install") stays English. `plugin.log` is always English and
-records the CIC's language number (`mmi.language=`).
+records both language numbers and every request, answer and page update.
 
 ## Android Auto on the same CIC
 
