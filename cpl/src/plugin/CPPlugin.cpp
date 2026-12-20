@@ -54,6 +54,7 @@ private:
 #include "cpl_i18n.h"
 #include "cpl_paths.h"
 #include "cpl_hmi_api.h"
+#include "dark_mode.h"
 
 /* QNX 6.3 libc (no C++ runtime headers available for this target). */
 extern "C" {
@@ -63,6 +64,7 @@ int close(int);
 int read(int, void*, unsigned int);
 int fsync(int);
 int unlink(const char*);
+int rename(const char*, const char*);
 int mkdir(const char*, int);
 int access(const char*, int);
 struct timespec { long tv_sec; long tv_nsec; };
@@ -107,7 +109,14 @@ namespace {
 /* IDs must match CPPlugin.xml. */
 enum {
     ACTION_BACK_MAIN = 303,
-    ACTION_CONNECT = 381, ACTION_DISCONNECT = 387,
+    ACTION_CONNECT = 381, ACTION_DISCONNECT = 387, ACTION_LOGS = 304,
+    ACTION_AUTO = 389,
+    ACTION_PHONES = 610, ACTION_PHONE_ROW = 611, /* 611..616 */
+    ACTION_PHONE_ADD = 617, ACTION_PHONE_CONNECT = 618, ACTION_PHONE_MAIN = 619, ACTION_PHONE_REMOVE = 620,
+    PAGE_PHONES = 40, PAGE_PHONES_FIRST = 41, PAGE_PHONE = 50, PAGE_PHONE_FIRST = 51,
+    ACTION_DARK_PAGE = 390, ACTION_DARK_FIRST = 391,   /* 391..394: the modes of dark_mode.h in order */
+    MODEL_DARK_FIRST = 395, MODEL_DARK_LINE = 399,     /* 395..398: those buttons' texts */
+    PAGE_DARK = 30, PAGE_DARK_FIRST = 31, EVENT_DARK = 407,
     MODEL_STATUS = 382,
     MODEL_GAP = 386,         /* the blank line between the buttons and the status */
     MODEL_BTN_FIRST = 440,   /* 440..442: button labels, in CPL_W_BTN_* order */
@@ -225,8 +234,8 @@ static void sh_widen(const char* text, unsigned short* out, unsigned cap) {
 }
 /* One UTF-16 unit as Latin-1; Polish letters lose their accent. */
 static char sh_latin(unsigned short c) {
-    static const unsigned short kFrom[16] = {0x104, 0x105, 0x106, 0x107, 0x118, 0x119, 0x141, 0x142, 0x143, 0x144,
-                                             0x15a, 0x15b, 0x179, 0x17a, 0x17b, 0x17c};
+    static const unsigned short kFrom[16] = {0x104, 0x105, 0x106, 0x107, 0x118, 0x119, 0x141, 0x142,
+                                             0x143, 0x144, 0x15a, 0x15b, 0x179, 0x17a, 0x17b, 0x17c};
     static const char kTo[] = "AaCcEeLlNnSsZzZz";
     if (c < 0x100) return (char)c;
     for (int i = 0; i < 16; ++i)
@@ -608,6 +617,52 @@ static void* lang_thread(void*) {
     return 0;
 }
 
+/* ---------------- "Dark mode" page ---------------- */
+static int sh_dark_mode() {
+    char t[16]; int f = open(CPL_DARK_TXT, 0 /* O_RDONLY */), n = f < 0 ? 0 : read(f, t, sizeof t);
+    if (f >= 0) close(f);
+    return dark_mode_of(t, n);
+}
+/* Written beside the old one first: a power cut leaves one or the other. */
+static int sh_dark_save(int mode) {
+    const char* w = dark_word(mode); int n = 0, ok;
+    while (w[n]) ++n;
+    int f = open(CPL_DARK_TXT ".new", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (f < 0) return 0;
+    ok = write(f, w, n) == n; fsync(f); close(f);
+    return ok && rename(CPL_DARK_TXT ".new", CPL_DARK_TXT) == 0;
+}
+static void sh_dark_show(void* app, int mode) {
+    static const char* const kText[DARK_MODES] = {CPL_MSG_DARK_NEVER, CPL_MSG_DARK_LIGHTS, CPL_MSG_DARK_NIGHT, CPL_MSG_DARK_ALWAYS};
+    for (int m = 0; m < DARK_MODES; ++m) {
+        char b[64]; unsigned n = sh_put_str(b, 0, kText[m]);
+        if (m == mode) n = sh_put_str(b, n, CPL_MSG_DARK_CHOSEN);
+        b[n] = 0; sh_ui(app, MODEL_DARK_FIRST + m, b);
+    }
+    if (sh_hmi) sh_hmi->on_dark(app, mode);
+}
+static bool onDarkFocus(void* obj, const KeyMap&) { sh_dark_show(obj, sh_dark_mode()); return false; }
+static bool onDarkParcel(void* obj, const bmw::Parcel&) { sh_dark_show(obj, sh_dark_mode()); return false; }
+static bool onDarkPage(void* obj, const bmw::Parcel&) {
+    sh_dark_show(obj, sh_dark_mode());
+    sh_trigger_event(obj, EVENT_DARK);
+    return true;
+}
+static bool dark_choose(void* obj, int mode) {
+    int ok = sh_dark_save(mode);
+    sh_clog_val("dark mode chosen (0 never, 1 with the lights, 2 at night, 3 always)", mode);
+    if (!ok) sh_clog("dark mode: could not be saved");
+    sh_dark_show(obj, ok ? mode : sh_dark_mode());
+    return true;
+}
+static bool onDarkNever(void* obj, const bmw::Parcel&) { return dark_choose(obj, DARK_NEVER); }
+static bool onDarkLights(void* obj, const bmw::Parcel&) { return dark_choose(obj, DARK_WITH_LIGHTS); }
+static bool onDarkNight(void* obj, const bmw::Parcel&) { return dark_choose(obj, DARK_AT_NIGHT); }
+static bool onDarkAlways(void* obj, const bmw::Parcel&) { return dark_choose(obj, DARK_ALWAYS); }
+
+/* ---------------- mmi.language (RHMI request model 431) ---------------- */
+/* Registered and read like vehicle.location (onLocation). Asked for when the page opens and on Connect (also
+ * auto-open's), until a number has come; the CIC then sends it again whenever the language is changed. */
 typedef bool (*ReadU32)(const bmw::Parcel*, unsigned*);
 static ReadU32 sh_read_u32 = 0;
 static int sh_lang_model = 0;   /* 1 handler added */
@@ -641,6 +696,9 @@ static void sh_language_request(void* app) {
     if (sh_lang_tries > 2) g_vd.activate(a, DATA_LANGUAGE, false);
     g_vd.activate(a, DATA_LANGUAGE, true);
 }
+template <int What> static bool onPhones(void* obj, const bmw::Parcel&) { return phones(obj, What); }
+template <int What> static bool onPhonesFocus(void* obj, const KeyMap&) { if (sh_hmi) sh_hmi->on_phones(obj, What); return false; }
+template <int What> static bool onPhonesParcel(void* obj, const bmw::Parcel&) { if (sh_hmi) sh_hmi->on_phones(obj, What); return false; }
 
 static void sh_page_open(void* obj) {
     sh_language_request(obj);
@@ -712,11 +770,19 @@ static void key_handlers(bmw::PluginApp* app) {
     AddMapSub add_map_sub = self ? (AddMapSub)dlsym(self, "_ZN3bmw9PluginApp17addHandlerWithMapEjjRKNS_8DelegateIbRKNS_3MapIjNS_7VariantEEEvvvEE") : 0;
     if (add_map && add_map_sub) {
         KeyHandler keys = {app, &onKeys}, focus = {app, &onFocus}, vis = {app, &onVisible}, page = {app, &onPageFocus};
+        KeyHandler list = {app, &onPhonesFocus<CPL_PHONES_SHOW>}, one = {app, &onPhonesFocus<CPL_PHONE_SHOW>};
+        KeyHandler keys = {app, &onKeys}, focus = {app, &onFocus}, vis = {app, &onVisible}, page = {app, &onPageFocus}, dark = {app, &onDarkFocus};
         add_map(app, CP_KEYS, keys);
         add_map_sub(app, CP_SCREEN, 1, focus);
         add_map_sub(app, CP_SCREEN, CP_EVENT_VISIBLE, vis);
         add_map_sub(app, PAGE_MAIN, 1, page);
         add_map_sub(app, PAGE_MAIN_FIRST, 1, page);
+        add_map_sub(app, PAGE_PHONES, 1, list);
+        add_map_sub(app, PAGE_PHONES_FIRST, 1, list);
+        add_map_sub(app, PAGE_PHONE, 1, one);
+        add_map_sub(app, PAGE_PHONE_FIRST, 1, one);
+        add_map_sub(app, PAGE_DARK, 1, dark);
+        add_map_sub(app, PAGE_DARK_FIRST, 1, dark);
         sh_clog("key handlers: addHandlerWithMap");
         return;
     }
@@ -725,6 +791,9 @@ static void key_handlers(bmw::PluginApp* app) {
     h.stub = &onFocusParcel; app->addHandler(CP_SCREEN, 1, h);
     h.stub = &onVisibleParcel; app->addHandler(CP_SCREEN, CP_EVENT_VISIBLE, h);
     h.stub = &onPageParcel; app->addHandler(PAGE_MAIN, 1, h); app->addHandler(PAGE_MAIN_FIRST, 1, h);
+    h.stub = &onPhonesParcel<CPL_PHONES_SHOW>; app->addHandler(PAGE_PHONES, 1, h); app->addHandler(PAGE_PHONES_FIRST, 1, h);
+    h.stub = &onPhonesParcel<CPL_PHONE_SHOW>; app->addHandler(PAGE_PHONE, 1, h); app->addHandler(PAGE_PHONE_FIRST, 1, h);
+    h.stub = &onDarkParcel; app->addHandler(PAGE_DARK, 1, h); app->addHandler(PAGE_DARK_FIRST, 1, h);
     sh_clog_val("key handlers: Parcel (no addHandlerWithMap), readers found", g_parcel_u8 && g_parcel_avail);
 }
 
@@ -952,6 +1021,24 @@ extern "C" void* cpl_create(bmw::IDispatcher& dispatcher, const char* name,
     sh_add(app, ACTION_CONNECT, &onConnect);
     sh_add(app, ACTION_DISCONNECT, &onDisconnect);
     for (int i = 0; i < ACTION_SET_COUNT; ++i) { Handler h; h.object = &sh_set_obj[i]; h.stub = &onSetting; app->addHandler(ACTION_SET_FIRST + i, h); }
+    sh_add(app, ACTION_AUTO, &onAuto);
+    sh_add(app, ACTION_LOGS, &onLogs);
+    sh_add(app, ACTION_PHONES, &onPhones<CPL_PHONES_OPEN>);
+    sh_add(app, ACTION_PHONE_ROW + 0, &onPhones<CPL_PHONE_ROW + 0>);
+    sh_add(app, ACTION_PHONE_ROW + 1, &onPhones<CPL_PHONE_ROW + 1>);
+    sh_add(app, ACTION_PHONE_ROW + 2, &onPhones<CPL_PHONE_ROW + 2>);
+    sh_add(app, ACTION_PHONE_ROW + 3, &onPhones<CPL_PHONE_ROW + 3>);
+    sh_add(app, ACTION_PHONE_ROW + 4, &onPhones<CPL_PHONE_ROW + 4>);
+    sh_add(app, ACTION_PHONE_ROW + 5, &onPhones<CPL_PHONE_ROW + 5>);
+    sh_add(app, ACTION_PHONE_ADD, &onPhones<CPL_PHONES_ADD>);
+    sh_add(app, ACTION_PHONE_CONNECT, &onPhones<CPL_PHONE_CONNECT>);
+    sh_add(app, ACTION_PHONE_MAIN, &onPhones<CPL_PHONE_MAIN>);
+    sh_add(app, ACTION_PHONE_REMOVE, &onPhones<CPL_PHONE_REMOVE>);
+    sh_add(app, ACTION_DARK_PAGE, &onDarkPage);
+    sh_add(app, ACTION_DARK_FIRST + DARK_NEVER, &onDarkNever);
+    sh_add(app, ACTION_DARK_FIRST + DARK_WITH_LIGHTS, &onDarkLights);
+    sh_add(app, ACTION_DARK_FIRST + DARK_AT_NIGHT, &onDarkNight);
+    sh_add(app, ACTION_DARK_FIRST + DARK_ALWAYS, &onDarkAlways);
     key_handlers(app);
     ptt_stock_capture(dlopen(0, 2));
     location_init(app);

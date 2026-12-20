@@ -47,6 +47,38 @@
 #define CPL_MSG_AUTO_NO_USB "noUSB" /* no USB watch */
 #define CPL_MSG_AUTO_PAUSE "pause" /* paused: starts failed */
 
+/* ---- "Phones" pages ---- */
+#define CPL_MSG_PHONE_NONAME "iPhone " /* + the last four digits of its Bluetooth address */
+#define CPL_MSG_PHONE_FREE "-"
+#define CPL_MSG_PHONE_HERE " (connected)"
+#define CPL_MSG_PHONE_IS_MAIN " (main)"
+#define CPL_MSG_PHONE_IS_LAST " (last)"
+#define CPL_MSG_PHONES_NONE "No phones yet"
+#define CPL_MSG_PHONES_ORDER "Tried from top to bottom"
+#define CPL_MSG_PHONES_MORE "More phones than fit: remove one"
+#define CPL_MSG_PHONES_ADDING "On the iPhone: Settings > Bluetooth, choose the car"
+#define CPL_MSG_PHONE_CONNECT "Connect now: "
+#define CPL_MSG_PHONE_MAIN_YES "Main phone: yes"
+#define CPL_MSG_PHONE_MAIN_NO "Main phone: no"
+#define CPL_MSG_PHONE_REMOVE "Remove"
+#define CPL_MSG_PHONE_REMOVE_SURE "Remove: press again"
+#define CPL_MSG_PHONE_REMOVED "Removed. Forget the car on the iPhone too"
+#define CPL_MSG_PHONE_DISCONNECT_FIRST "Press Disconnect first"
+#define CPL_MSG_PHONE_HERE_ALREADY "Already connected"
+#define CPL_MSG_PHONE_NOT_SAVED "Could not be saved"
+/* ---- "Dark mode" page: its choices (the chosen one gets the mark) and the line under them ---- */
+#define CPL_MSG_DARK_NEVER "Never"
+#define CPL_MSG_DARK_LIGHTS "With lights on"
+#define CPL_MSG_DARK_NIGHT "At night"
+#define CPL_MSG_DARK_ALWAYS "Always"
+#define CPL_MSG_DARK_CHOSEN " (selected)"
+#define CPL_MSG_DARK_BEAM "Lights: "
+#define CPL_MSG_DARK_DAY "  Car: "
+#define CPL_MSG_DARK_IS_DAY "day"
+#define CPL_MSG_DARK_IS_NIGHT "night"
+#define CPL_MSG_DARK_UNKNOWN "not known"
+#define CPL_MSG_DARK_NEXT "From the next Connect"
+
 /* ---- Talking to the CIC ---- */
 #define CPL_MSG_CIC_NOT_RESPONDING_RETRY "Not responding, try again"
 #define CPL_MSG_CIC_NOT_RESPONDING "Not responding"

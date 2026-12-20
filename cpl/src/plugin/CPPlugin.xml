@@ -6,6 +6,27 @@
       <hmiAction id="303" target="20" />
       <raAction id="381" />
       <raAction id="387" />
+      <raAction id="389" />
+      <raAction id="304" />
+      <raAction id="610" />
+      <raAction id="611" />
+      <raAction id="612" />
+      <raAction id="613" />
+      <raAction id="614" />
+      <raAction id="615" />
+      <raAction id="616" />
+      <raAction id="617" />
+      <raAction id="618" />
+      <raAction id="619" />
+      <raAction id="620" />
+      <hmiAction id="632" target="40" />
+      <hmiAction id="633" target="50" />
+      <raAction id="390" />
+      <raAction id="391" />
+      <raAction id="392" />
+      <raAction id="393" />
+      <raAction id="394" />
+      <hmiAction id="404" target="30" />
       <hmiAction id="403" target="410" />
       <raAction id="411" />
       <raAction id="520" />
@@ -16,6 +37,11 @@
     <models>
       <raDataModel id="382" />
       <raDataModel id="386" />
+      <raDataModel id="395" />
+      <raDataModel id="396" />
+      <raDataModel id="397" />
+      <raDataModel id="398" />
+      <raDataModel id="399" />
       <raDataModel id="440" />
       <raDataModel id="441" />
       <raDataModel id="442" />
@@ -25,6 +51,18 @@
       <raDataModel id="553" />
       <raBoolModel id="560" value="FALSE" />
       <raBoolModel id="561" value="FALSE" />
+      <raDataModel id="443" />
+      <raDataModel id="621" />
+      <raDataModel id="622" />
+      <raDataModel id="623" />
+      <raDataModel id="624" />
+      <raDataModel id="625" />
+      <raDataModel id="626" />
+      <raDataModel id="627" />
+      <raDataModel id="628" />
+      <raDataModel id="629" />
+      <raDataModel id="630" />
+      <raDataModel id="631" />
       <raDataRequestModel id="430" modelType="vehicle.location" />
       <raDataRequestModel id="431" modelType="mmi.language" />
     </models>
@@ -37,6 +75,10 @@
           <label id="27" text="" model="386">
             <properties><property id="2" value="false" /></properties>
           </label>
+          <button id="25" action="610" text="Phones" />
+          <button id="26" action="389" text="Auto-open" model="442" />
+          <button id="28" action="390" text="Dark mode" />
+          <button id="24" action="304" text="Logging" model="443" />
           <label id="23" text="" model="382" />
         </components>
       </hmiState>
@@ -49,6 +91,33 @@
           </label>
         </components>
       </hmiState>
+      <hmiState id="40" text="Phones">
+        <components>
+          <button id="41" action="617" text="Add a phone" />
+          <button id="42" action="611" text="-" model="621" />
+          <button id="43" action="612" text="-" model="622" />
+          <button id="44" action="613" text="-" model="623" />
+          <button id="45" action="614" text="-" model="624" />
+          <button id="46" action="615" text="-" model="625" />
+          <button id="47" action="616" text="-" model="626" />
+          <label id="48" text="" model="627" />
+        </components>
+      </hmiState>
+      <hmiState id="50" text="Phone">
+        <components>
+          <button id="51" action="618" text="Connect now" model="628" />
+          <button id="52" action="619" text="Main phone" model="629" />
+          <button id="53" action="620" text="Remove" model="630" />
+          <label id="54" text="" model="631" />
+      <hmiState id="30" text="Dark mode">
+        <components>
+          <button id="31" action="391" text="Never" model="395" />
+          <button id="32" action="392" text="With lights on" model="396" />
+          <button id="33" action="393" text="At night" model="397" />
+          <button id="34" action="394" text="Always" model="398" />
+          <label id="35" text="" model="399" />
+        </components>
+      </hmiState>
       <terminalUI id="410" action="411" text="Apple CarPlay">
         <properties><property id="26" value="2,0,8" /></properties>
         <components />
@@ -58,6 +127,9 @@
       <actionEvent id="402" action="403" />
       <actionEvent id="406" action="303" />
       <actionEvent id="650" action="640" />
+      <actionEvent id="634" action="632" />
+      <actionEvent id="635" action="633" />
+      <actionEvent id="407" action="404" />
     </events>
   </pluginApp>
 </pluginApps>

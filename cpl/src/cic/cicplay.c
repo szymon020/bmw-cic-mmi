@@ -60,6 +60,7 @@
 #include "cp_mfi.h"
 #include "cpl_messages.h"
 #include "cpl_paths.h"
+#include "../plugin/dark_mode.h"
 #include "dsp_hooks.h"
 #include "file_writer.h"
 #include "input_latency.h"
@@ -124,6 +125,15 @@ static struct cp_wireless *g_wireless = NULL;
 static struct cp_stream *g_pending_bt_stream = NULL;
 static char g_bt_peer[24] = "";
 static volatile int g_bt_drop_req = 0;
+/* Which of several phones is here (under g_lock). The Wi-Fi shows a phone under an address of its own, so the first one
+ * to join after the Bluetooth link came is taken for the phone on that link, and remembered (bt_stack.h). */
+static uint8_t g_sta[6];
+static int g_sta_here, g_sta_fresh; /* fresh: joined as the first after the Bluetooth link */
+static int g_bt_waits_sta;
+/* What the phone itself said in AirPlay's SETUP (under g_lock): certain, unlike the guess above. */
+static char g_said_bt[18];
+static uint8_t g_said_wifi[6];
+static int g_said_has_wifi;
 
 /* ---------------- media: only while the plugin holds the route ---------------- */
 #define AUDIO_SLOTS 4                  /* stream types 100..103 */
@@ -1156,6 +1166,7 @@ static void on_wl_rfcomm_ready(void *user, struct cp_stream *stream, const char 
     old = g_pending_bt_stream;
     g_pending_bt_stream = stream;
     snprintf(g_bt_peer, sizeof(g_bt_peer), "%s", peer_mac ? peer_mac : "");
+    g_bt_waits_sta = 1;
     pthread_mutex_unlock(&g_lock);
     if (old)
         old->close(old);
@@ -1174,16 +1185,25 @@ static void on_wl_rfcomm_closed(void *user, const char *peer_mac)
 static void on_wl_sta_authorized(void *user, const uint8_t sta_mac[6])
 {
     (void)user;
-    (void)sta_mac;
     LOGI(TAG, "wireless STA authorized on 5 GHz AP");
+    pthread_mutex_lock(&g_lock);
+    if (!g_sta_here || !g_sta_fresh || memcmp(g_sta, sta_mac, 6) != 0)
+        g_sta_fresh = g_bt_waits_sta;
+    memcpy(g_sta, sta_mac, 6);
+    g_sta_here = 1;
+    g_bt_waits_sta = 0;
+    pthread_mutex_unlock(&g_lock);
     status(CPL_MSG_WL_JOINED);
 }
 
 static void on_wl_sta_disconnected(void *user, const uint8_t sta_mac[6], int why)
 {
     (void)user;
-    (void)sta_mac;
     LOGI(TAG, "wireless STA disconnected (%s)", ap_sta_gone_text(why));
+    pthread_mutex_lock(&g_lock);
+    if (memcmp(g_sta, sta_mac, 6) == 0)
+        g_sta_here = 0;
+    pthread_mutex_unlock(&g_lock);
 }
 
 /* Connected to AirPlay, whatever the stage. */
@@ -1191,6 +1211,72 @@ static int on_wl_airplay_came(void *user)
 {
     (void)user;
     return g_state != AIRPLAY_STATE_LISTENING && g_state != AIRPLAY_STATE_DISCONNECTED;
+}
+
+/* The phone AirPlay runs with, by its Bluetooth address ("": not known). owner is kept while it runs; used: whether it
+ * has been noted as the last one used. */
+/* "aa:bb:..." to 6 bytes, 0; -1 if it is not an address. */
+static int mac_bytes(const char *s, uint8_t out[6])
+{
+    unsigned b[6];
+    if (!s || sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6)
+        return -1;
+    for (int i = 0; i < 6; i++)
+        out[i] = (uint8_t)b[i];
+    return 0;
+}
+
+static void on_phone_ids(void *user, const char *bluetooth, const char *wifi)
+{
+    uint8_t bt[6], st[6];
+    (void)user;
+    int has_bt = mac_bytes(bluetooth, bt) == 0, has_wifi = mac_bytes(wifi, st) == 0;
+    pthread_mutex_lock(&g_lock);
+    g_said_bt[0] = '\0';
+    if (has_bt) /* written as bt_stack writes it, so that the two compare */
+        snprintf(g_said_bt, sizeof(g_said_bt), "%02X:%02X:%02X:%02X:%02X:%02X", bt[0], bt[1], bt[2], bt[3], bt[4], bt[5]);
+    memcpy(g_said_wifi, st, 6);
+    g_said_has_wifi = has_bt && has_wifi;
+    pthread_mutex_unlock(&g_lock);
+}
+
+static void phones_tick(struct cp_wireless *w, char owner[18], int *used)
+{
+    char peer[24], said[18], by_wifi[18] = "";
+    uint8_t sta[6], said_wifi[6];
+    int here, fresh, said_has_wifi;
+    if (!on_wl_airplay_came(NULL)) {
+        owner[0] = '\0';
+        *used = 0;
+        pthread_mutex_lock(&g_lock);
+        g_said_bt[0] = '\0';
+        g_said_has_wifi = 0;
+        pthread_mutex_unlock(&g_lock);
+        cp_wireless_phones(w, NULL);
+        return;
+    }
+    pthread_mutex_lock(&g_lock);
+    snprintf(peer, sizeof(peer), "%s", g_bt_peer);
+    snprintf(said, sizeof(said), "%s", g_said_bt);
+    memcpy(said_wifi, g_said_wifi, 6);
+    said_has_wifi = g_said_has_wifi;
+    memcpy(sta, g_sta, 6);
+    here = g_sta_here;
+    fresh = here && g_sta_fresh && peer[0];
+    pthread_mutex_unlock(&g_lock);
+    if (said[0] && strcmp(owner, said) != 0) {
+        LOGI(TAG, "the phone gave its addresses in AirPlay's SETUP: %s", said);
+        snprintf(owner, 18, "%s", said);
+    } else if (!owner[0]) { /* until its SETUP: a guess */
+        if (here && !fresh)
+            (void)cp_wireless_phone_by_wifi(w, sta, by_wifi);
+        snprintf(owner, 18, "%s", by_wifi[0] ? by_wifi : peer);
+    }
+    cp_wireless_phones(w, owner[0] ? owner : NULL);
+    if (!*used && owner[0] && g_state == AIRPLAY_STATE_ACTIVE) {
+        *used = 1;
+        cp_wireless_phone_used(w, owner, said_has_wifi ? said_wifi : fresh && strcmp(owner, peer) == 0 ? sta : NULL);
+    }
 }
 
 static void on_wl_progress(void *user, const char *text)
@@ -1310,6 +1396,14 @@ static void send_location(const struct cpl_location *loc)
     }
 
     iap2_send_location(g_iap2, nmea);
+}
+
+/* Plugin: 1 dark, 0 light. The session loop tells the phone; a later session is told at its start. */
+static volatile int g_night = -1;
+void cicplay_night(int night)
+{
+    g_night = night;
+    wake_worker();
 }
 
 /* ---------------- input queue (plugin -> phone) ---------------- */
@@ -1560,6 +1654,17 @@ static void *worker(void *arg)
     ac.height_px = CPL_HEIGHT;
     ac.max_fps = CPL_FPS;
     {
+        char word[16];
+        FILE *f = fopen(CPL_DARK_TXT, "r");
+        int n = f ? (int)fread(word, 1, sizeof(word), f) : 0;
+        if (f)
+            fclose(f);
+        ac.automatic_look = dark_mode_of(word, n) != DARK_NEVER;
+        if (!ac.automatic_look)
+            g_night = -1;          /* what an earlier session was told is not for this one */
+        LOGI(TAG, "dark mode: %s", ac.automatic_look ? "on" : "never");
+    }
+    {
         FILE *f = fopen(CPL_FPS_TXT, "r");
         int v = 0;
         if (f) {
@@ -1618,6 +1723,9 @@ static void *worker(void *arg)
     pthread_mutex_lock(&g_lock);
     g_wireless_mode = wireless;
     g_bt_peer[0] = '\0';
+    g_sta_here = g_sta_fresh = g_bt_waits_sta = 0;
+    g_said_bt[0] = '\0';
+    g_said_has_wifi = 0;
     pthread_mutex_unlock(&g_lock);
     g_bt_drop_req = 0;
 
@@ -1655,6 +1763,7 @@ static void *worker(void *arg)
         .command = on_command,
         .phone_call = on_phone_call,
         .teardown_all = on_teardown_all,
+        .phone_ids = on_phone_ids,
     };
     /* Before the receiver: its callbacks may open voice streams at once. */
     voice_start();
@@ -1786,6 +1895,9 @@ static void *worker(void *arg)
     }
 
     struct timespec last_idr = {0, 0};
+    char phone[18] = "";
+    int phone_used = 0;
+    int night_was = -1;
     int voice_was = 0, conn_was = 0, prompt_was = 0, pconn_was = 0, il_was_active = 0;
     struct cpu_mark cpu_a;
     cpu_read(&cpu_a);
@@ -1848,6 +1960,7 @@ static void *worker(void *arg)
                     iap2_close_bluetooth(cur);
                 cp_wireless_drop_bt(wireless_ctx);
             }
+            phones_tick(wireless_ctx, phone, &phone_used);
         }
         media_apply(&s);
         if (g_mirror && g_start_sent_ms && g_state == AIRPLAY_STATE_LISTENING &&
@@ -1870,6 +1983,12 @@ static void *worker(void *arg)
             pthread_mutex_unlock(&g_lock);
             status(CPL_MSG_IPHONE_NO_CONNECT);
             break;
+        }
+        int night_now = g_night;
+        if (night_now >= 0 && night_now != night_was) {
+            night_was = night_now;
+            LOGI(TAG, "night mode %d: %s", night_now,
+                 airplay_set_night_mode(airplay, night_now != 0) == 0 ? "sent" : "kept for the session's start");
         }
         int voice_now = voice_busy(), conn_now = g_voice_conn;
         if (voice_now != voice_was) {

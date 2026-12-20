@@ -105,6 +105,8 @@ struct cp_wireless {
     struct cp_mdns *mdns;
     struct cp_ctrl *ctrl;
     struct bt_stack *bt;
+    uint8_t shut_out[AP_SHUT_OUT_MAX][6]; /* as last given to mlme */
+    int shut_out_n;
 
     /* Async TX queue off the lwIP core lock */
     struct tx_item *txq;
@@ -152,18 +154,20 @@ static uint64_t mono_ms(void)
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
 }
 
-static void rng_fill(struct cp_wireless *w, uint8_t *out, size_t len)
+/* Fill out[] with cryptographically secure random bytes from the seeded
+ * CTR_DRBG. Returns 0 on success. If the DRBG is not ready or fails, returns -1
+ * and fills nothing: key material (WPA2 passphrase, GTK, nonces) is NEVER
+ * derived from a predictable source such as uptime. Every caller must fail
+ * closed on -1 rather than start the AP with guessable keys. */
+static int rng_fill(struct cp_wireless *w, uint8_t *out, size_t len)
 {
     if (w->rng_ready && mbedtls_ctr_drbg_random(&w->drbg, out, len) == 0)
-        return;
-    uint64_t t = mono_ms();
-    for (size_t i = 0; i < len; i++) {
-        t = t * 6364136223846793005ull + 1442695040888963407ull;
-        out[i] = (uint8_t)(t >> 32);
-    }
+        return 0;
+    cp_log(CP_LOG_ERROR, TAG, "secure RNG unavailable: refusing to generate key material");
+    return -1;
 }
 
-static void load_or_make_psk(struct cp_wireless *w, const char *state_dir)
+static int load_or_make_psk(struct cp_wireless *w, const char *state_dir)
 {
     static const char alnum[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
     char path[300];
@@ -178,14 +182,17 @@ static void load_or_make_psk(struct cp_wireless *w, const char *state_dir)
                     memcpy(w->passphrase, line, n);
                     w->passphrase[n] = '\0';
                     fclose(f);
-                    return;
+                    return 0;
                 }
             }
             fclose(f);
         }
     }
     uint8_t rnd[16];
-    rng_fill(w, rnd, sizeof(rnd));
+    if (rng_fill(w, rnd, sizeof(rnd)) != 0) {
+        w->passphrase[0] = '\0';
+        return -1; /* fail closed: no secure RNG means no passphrase, so the AP will not start */
+    }
     for (int i = 0; i < 16; i++)
         w->passphrase[i] = alnum[rnd[i] % (sizeof(alnum) - 1u)];
     w->passphrase[16] = '\0';
@@ -197,6 +204,7 @@ static void load_or_make_psk(struct cp_wireless *w, const char *state_dir)
             fclose(f);
         }
     }
+    return 0;
 }
 
 /* ---- ap_mlme callbacks ---- */
@@ -352,7 +360,12 @@ static int cb_beacon_changed(void *user)
 
 static void cb_rand(void *user, uint8_t *out, size_t len)
 {
-    rng_fill((struct cp_wireless *)user, out, len);
+    /* Callback type is void, so it cannot signal failure. Never leave the
+     * buffer uninitialised (that would leak stack memory into a nonce); zero it
+     * instead. In practice this path is unreachable once the AP is up, because
+     * a failed RNG at start leaves keys_ok false and the AP never starts. */
+    if (rng_fill((struct cp_wireless *)user, out, len) != 0)
+        memset(out, 0, len);
 }
 
 static void cb_sta_authorized(void *user, const uint8_t sta_mac[6])
@@ -598,11 +611,24 @@ static void on_bt_rfcomm_closed(void *user, const char *peer_mac)
 static void *keys_main(void *arg)
 {
     struct cp_wireless *w = arg;
-    if (mbedtls_ctr_drbg_seed(&w->drbg, mbedtls_entropy_func, &w->entropy,
-                              (const unsigned char *)"bmw-cic-wifi", 12) == 0)
-        w->rng_ready = 1;
-    load_or_make_psk(w, w->cfg.state_dir);
-    w->keys_ok = ap_wpa2_pbkdf2_pmk(w->passphrase, w->ssid, w->pmk) == 0;
+    /* Seed the CTR_DRBG from the entropy source. On the CIC entropy comes from
+     * timer jitter and can be briefly unavailable, so retry a few times with a
+     * short wait before giving up, rather than ever falling back to a weak
+     * source. If the user supplied their own password this is not needed, as
+     * load_or_make_psk uses the file without generating anything. */
+    for (int attempt = 0; attempt < 5 && !w->rng_ready; attempt++) {
+        if (mbedtls_ctr_drbg_seed(&w->drbg, mbedtls_entropy_func, &w->entropy,
+                                  (const unsigned char *)"bmw-cic-wifi", 12) == 0) {
+            w->rng_ready = 1;
+            break;
+        }
+        {
+            struct timespec ts = {0, 200000000}; /* 0.2 s */
+            nanosleep(&ts, NULL);
+        }
+    }
+    w->keys_ok = load_or_make_psk(w, w->cfg.state_dir) == 0 &&
+                 ap_wpa2_pbkdf2_pmk(w->passphrase, w->ssid, w->pmk) == 0;
     return NULL;
 }
 
@@ -721,7 +747,8 @@ struct cp_wireless *cp_wireless_start(struct rtl_usb *wlan_usb, struct bt_hci_us
     memcpy(mcfg.bssid, w->bssid, 6);
     snprintf(mcfg.ssid, sizeof(mcfg.ssid), "%s", w->ssid);
     memcpy(mcfg.pmk, w->pmk, sizeof(mcfg.pmk));
-    rng_fill(w, mcfg.gtk, sizeof(mcfg.gtk));
+    if (rng_fill(w, mcfg.gtk, sizeof(mcfg.gtk)) != 0)
+        goto fail;
     mcfg.channel = w->channel;
     mcfg.bw_mhz = w->bw_mhz;
     mcfg.sta_idle_timeout_ms = 15000;
@@ -964,4 +991,36 @@ void cp_wireless_clear_manual_disconnect(struct cp_wireless *w)
 {
     if (w && w->bt)
         bt_stack_clear_manual_disconnect(w->bt);
+}
+
+void cp_wireless_phones(struct cp_wireless *w, const char *session_peer)
+{
+    uint8_t out[AP_SHUT_OUT_MAX][6];
+    int n;
+    if (!w || !w->bt)
+        return;
+    bt_stack_hold(w->bt, session_peer);
+    n = bt_stack_shut_out(w->bt, session_peer, out, AP_SHUT_OUT_MAX);
+    if (n == w->shut_out_n && memcmp(out, w->shut_out, (size_t)n * 6u) == 0)
+        return;
+    memcpy(w->shut_out, out, (size_t)n * 6u);
+    w->shut_out_n = n;
+    pthread_mutex_lock(&w->rtl_lock);
+    ap_mlme_shut_out(&w->mlme, out, n);
+    pthread_mutex_unlock(&w->rtl_lock);
+}
+
+void cp_wireless_phone_used(struct cp_wireless *w, const char *peer_mac, const uint8_t *sta)
+{
+    if (!w || !w->bt)
+        return;
+    bt_stack_mark_used(w->bt, peer_mac);
+    if (sta)
+        bt_stack_learn_wifi(w->bt, peer_mac, sta);
+}
+
+int cp_wireless_phone_by_wifi(struct cp_wireless *w, const uint8_t sta[6], char out[18])
+{
+    out[0] = '\0';
+    return w && w->bt ? bt_stack_peer_by_wifi(w->bt, sta, out) : 0;
 }
