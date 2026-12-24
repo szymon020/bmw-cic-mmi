@@ -133,7 +133,7 @@ enum {
     PAGE_DARK = 30, PAGE_DARK_FIRST = 31,
     MODEL_STATUS = 382,
     MODEL_GAP = 386,         /* the blank line between the buttons and the status */
-    MODEL_BTN_FIRST = 440,   /* 440..442: button labels, in CPL_W_BTN_* order */
+    MODEL_BTN_FIRST = 440,   /* 440..443: button labels, in CPL_W_BTN_* order */
     ACTION_SET_FIRST = 520, ACTION_SET_ROWS = 3,   /* 520..522: Settings and its rows (cicplay_hmi_settings 0..2) */
     ACTION_SET_DARK = 525, ACTION_SET_COUNT = 4,   /* Settings' Dark mode row: cicplay_hmi_settings 3 */
     PAGE_MAIN = 20, PAGE_MAIN_FIRST = 21,
@@ -345,7 +345,7 @@ static void sh_bool(void* a, unsigned m, int on) {
 static volatile int sh_lang = CPL_LANG_EN;   /* column, from sh_cic_lang */
 static volatile int sh_cic_lang = 0;         /* the CIC's language number, 0 until one is read */
 static void sh_buttons(void* a) {
-    for (int i = 0; i < 3; ++i) {   /* CPL_W_BTN_CONNECT.. in model order */
+    for (int i = 0; i < 4; ++i) {   /* CPL_W_BTN_CONNECT.. in model order */
         char b[64];
         b[cpl_word_put(b, 0, sizeof b, CPL_W_BTN_CONNECT + i, sh_lang)] = 0;
         sh_ui(a, MODEL_BTN_FIRST + i, b);

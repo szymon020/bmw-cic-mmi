@@ -164,8 +164,8 @@ Off, none of this runs and nothing of HmiMain is hooked.
 
 ## Languages
 
-The CarPlay page follows the language set on the CIC: the button labels, the settings page with its title and the
-status line are shown in English, German, French, Italian, Spanish, Dutch, Portuguese, Polish, Russian,
+The CarPlay page follows the language set on the CIC: the button labels, the status line and the Settings, "Dark mode"
+and "Phones" pages with their titles are shown in English, German, French, Italian, Spanish, Dutch, Portuguese, Polish, Russian,
 Simplified Chinese (mmi.language 11; any other language, including Traditional Chinese: English).
 CPPlugin.so looks once a second, and when the page opens, at which language HmiMain shows its own menus in, so a
 language that is known late or changed shows up while the page is open. It finds this through HmiMain's exported symbols

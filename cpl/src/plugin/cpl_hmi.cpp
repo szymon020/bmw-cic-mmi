@@ -145,6 +145,7 @@ enum {
     MODEL_PHONE_CONNECT = 628, MODEL_PHONE_MAIN = 629 /* raBoolModel */, MODEL_PHONE_REMOVE = 630,
     MODEL_PHONE_MAIN_TEXT = 636, MODEL_PHONE_DEL_LINE = 637, MODEL_PHONE_DEL_YES = 639, MODEL_PHONE_DEL_NO = 641,
     MODEL_PHONE_TITLE = 666,   /* the Phone page's title: the phone's name */
+    MODEL_PHONES_TITLE = 667, MODEL_PHONES_ADD = 668, MODEL_ADD_TITLE = 669, MODEL_PHONE_DEL_TITLE = 670, MODEL_PAIR_TITLE = 671,
     MODEL_PAIR_TEXT = 653 /* an Info label: wraps */, MODEL_PAIR_CODE = 654, MODEL_PAIR_YES = 656, MODEL_PAIR_NO = 657,
     MODEL_ADD_TEXT = 661 /* an Info label: wraps */, MODEL_ADD_NEXT = 662,
     EVENT_OPEN_CP = 402, EVENT_MAIN = 406, EVENT_PHONES = 634, EVENT_PHONE = 635, EVENT_PHONE_DEL = 642,
@@ -326,6 +327,12 @@ static void ui_send(void* a, unsigned m, const char* v, int remember) {
     g_host.ui(a, m, out);
 }
 static void ui(void* a, unsigned m, const char* v) { ui_send(a, m, v, 1); }
+/* en in the page language; not for the status line, which ui_send translates itself. */
+static void ui_tr(void* a, unsigned m, const char* en) {
+    char b[200];
+    b[tr_append(b, 0, sizeof b, en)] = 0;
+    ui(a, m, b);
+}
 static inline int host_tick(void* a, unsigned m, int on) { return a && g_host.tick && g_host.tick(a, m, on); }
 static inline void host_trigger(void* a, unsigned e) { if (a && g_host.trigger_event) g_host.trigger_event(a, e); }
 static inline void location_activate(void* a) { if (a && g_host.location_activate) g_host.location_activate(a); }
@@ -3697,16 +3704,16 @@ static void dark_log(int why) {
 }
 /* The "Dark mode" page (CPPlugin.xml 30..36): radio buttons 391..394 on raBoolModels 562..565 with texts 395..398, and
  * the line 399. Its event 407 opens it. */
-enum { DARK_M_TEXT = 395, DARK_M_LINE = 399, DARK_T_FIRST = 562, DARK_EV_PAGE = 407 };
+enum { DARK_M_TEXT = 395, DARK_M_LINE = 399, DARK_M_TITLE = 672, DARK_T_FIRST = 562, DARK_EV_PAGE = 407 };
 static const char* const kDarkText[DARK_MODES] = {CPL_MSG_DARK_NEVER, CPL_MSG_DARK_LIGHTS, CPL_MSG_DARK_NIGHT, CPL_MSG_DARK_ALWAYS};
 /* The line on the page: what the car says now, or that the choice has to wait. */
 static void dark_line() {
-    if (!g_dark_told) { ui(g_app, DARK_M_LINE, g_dark_mode == DARK_NEVER ? "" : CPL_MSG_DARK_NEXT); return; }
+    if (!g_dark_told) { ui_tr(g_app, DARK_M_LINE, g_dark_mode == DARK_NEVER ? "" : CPL_MSG_DARK_NEXT); return; }
     int b = dark_by_beam(g_dark_s[0].last), d = dark_by_day(g_dark_s[1].last);
-    char t[96]; unsigned n = put_str(t, 0, CPL_MSG_DARK_BEAM);
-    n = put_str(t, n, b < 0 ? CPL_MSG_DARK_UNKNOWN : b ? CPL_MSG_DARK_ON : CPL_MSG_DARK_OFF);
-    n = put_str(t, n, CPL_MSG_DARK_DAY);
-    n = put_str(t, n, d < 0 ? CPL_MSG_DARK_UNKNOWN : d ? CPL_MSG_DARK_IS_NIGHT : CPL_MSG_DARK_IS_DAY);
+    char t[128]; unsigned n = tr_append(t, 0, sizeof t, CPL_MSG_DARK_BEAM);
+    n = tr_append(t, n, sizeof t, b < 0 ? CPL_MSG_DARK_UNKNOWN : b ? CPL_MSG_DARK_ON : CPL_MSG_DARK_OFF);
+    n = tr_append(t, n, sizeof t, CPL_MSG_DARK_DAY);
+    n = tr_append(t, n, sizeof t, d < 0 ? CPL_MSG_DARK_UNKNOWN : d ? CPL_MSG_DARK_IS_NIGHT : CPL_MSG_DARK_IS_DAY);
     t[n] = 0; ui(g_app, DARK_M_LINE, t);
 }
 static void dark_decide() {
@@ -5861,6 +5868,7 @@ static void set_read() {
  * the chosen one's text where HmiMain cannot be told. Then the line of what the car says. HMI thread. ---- */
 static void dark_page(void* app) {
     char b[64];
+    ui_tr(app, DARK_M_TITLE, CPL_MSG_DARK_TITLE);
     for (int m = 0; m < DARK_MODES; ++m) {
         unsigned n = set_tick(app, DARK_T_FIRST + m, m == g_dark_mode, b, sizeof b);
         b[tr_append(b, n, sizeof b, kDarkText[m])] = 0;
@@ -5936,19 +5944,23 @@ static int phones_read() {
 static void phones_show(void* app) {
     static char t[CPL_PHONE_ROWS][PHONE_TEXT_MAX];
     const char* rows[CPL_PHONE_ROWS];
+    char b[64];
     int last = 1;
+    b[cpl_word_put(b, 0, sizeof b, CPL_W_BTN_PHONES, g_lang)] = 0;
+    ui(app, MODEL_PHONES_TITLE, b);
+    ui_tr(app, MODEL_PHONES_ADD, CPL_MSG_PHONES_ADD);
     phones_read();
     for (int i = 0; i < g_ph_n; ++i) {
         const bt_phone& p = g_ph[i];
         unsigned n = put_phone(t[i], 0, p);
-        n = put_str(t[i], n, p.main ? CPL_MSG_PHONE_IS_MAIN : p.used && last ? CPL_MSG_PHONE_IS_LAST : "");
-        n = put_str(t[i], n, p.here ? CPL_MSG_PHONE_HERE : "");
+        n = tr_append(t[i], n, sizeof t[i], p.main ? CPL_MSG_PHONE_IS_MAIN : p.used && last ? CPL_MSG_PHONE_IS_LAST : "");
+        n = tr_append(t[i], n, sizeof t[i], p.here ? CPL_MSG_PHONE_HERE : "");
         t[i][n] = 0;
         if (!p.main) last = 0;
         rows[i] = t[i];
     }
     if (g_ph_n) ui_rows(app, MODEL_PHONE_LIST, rows, g_ph_n);
-    else { rows[0] = CPL_MSG_PHONES_NONE; ui_rows(app, MODEL_PHONE_LIST, rows, 1); }   /* a row that does nothing */
+    else { t[0][tr_append(t[0], 0, sizeof t[0], CPL_MSG_PHONES_NONE)] = 0; rows[0] = t[0]; ui_rows(app, MODEL_PHONE_LIST, rows, 1); }   /* a row that does nothing */
 }
 static const bt_phone* phone_chosen() {
     phones_read();
@@ -5963,20 +5975,21 @@ static void phone_show(void* app, int why) {
     if (!p) return;
     t[put_phone(t, 0, *p)] = 0;
     ui(app, MODEL_PHONE_TITLE, t);
-    ui(app, MODEL_PHONE_MAIN_TEXT, why == PHONE_MAIN_NOT_SAVED ? CPL_MSG_PHONE_MAIN_NOT_SAVED : CPL_MSG_PHONE_MAIN);
+    ui_tr(app, MODEL_PHONE_MAIN_TEXT, why == PHONE_MAIN_NOT_SAVED ? CPL_MSG_PHONE_MAIN_NOT_SAVED : CPL_MSG_PHONE_MAIN);
     ui_bool(app, MODEL_PHONE_MAIN, p->main);
-    ui(app, MODEL_PHONE_CONNECT, p->here ? CPL_MSG_PHONE_CONNECTED
-                                 : why == PHONE_CONNECT_BUSY ? CPL_MSG_PHONE_CONNECT_BUSY : CPL_MSG_PHONE_CONNECT);
-    ui(app, MODEL_PHONE_REMOVE, why == PHONE_REMOVE_BUSY ? CPL_MSG_PHONE_REMOVE_BUSY : CPL_MSG_PHONE_REMOVE);
+    ui_tr(app, MODEL_PHONE_CONNECT, p->here ? CPL_MSG_PHONE_CONNECTED
+                                    : why == PHONE_CONNECT_BUSY ? CPL_MSG_PHONE_CONNECT_BUSY : CPL_MSG_PHONE_CONNECT);
+    ui_tr(app, MODEL_PHONE_REMOVE, why == PHONE_REMOVE_BUSY ? CPL_MSG_PHONE_REMOVE_BUSY : CPL_MSG_PHONE_REMOVE);
 }
 static void phone_del_show(void* app) {
     char t[PHONE_TEXT_MAX];
     const bt_phone* p = phone_chosen();
     if (!p) return;
-    t[put_str(t, put_phone(t, put_str(t, 0, CPL_MSG_PHONE_REMOVE_ASK), *p), CPL_MSG_PHONE_REMOVE_END)] = 0;
+    t[tr_append(t, put_phone(t, tr_append(t, 0, sizeof t, CPL_MSG_PHONE_REMOVE_ASK), *p), sizeof t, CPL_MSG_PHONE_REMOVE_END)] = 0;
+    ui_tr(app, MODEL_PHONE_DEL_TITLE, CPL_MSG_PHONE_REMOVE_TITLE);
     ui(app, MODEL_PHONE_DEL_LINE, t);
-    ui(app, MODEL_PHONE_DEL_YES, CPL_MSG_PHONE_REMOVE);
-    ui(app, MODEL_PHONE_DEL_NO, CPL_MSG_PHONE_KEEP);
+    ui_tr(app, MODEL_PHONE_DEL_YES, CPL_MSG_PHONE_REMOVE);
+    ui_tr(app, MODEL_PHONE_DEL_NO, CPL_MSG_PHONE_KEEP);
 }
 /* ---- "Add a phone": what to do on the iPhone, then Next turns Bluetooth on (a session, as Connect) and keeps the known
  * phones out (bt_phones_ask). The pairing page opens by itself once the iPhone asks; Yes goes to the CarPlay page, where
@@ -5984,16 +5997,19 @@ static void phone_del_show(void* app) {
 enum { ADD_STEPS, ADD_WAIT, ADD_AGAIN, ADD_BUSY };
 static int g_add = ADD_STEPS;
 static void add_show(void* app) {
-    char name[CPL_NAME_MAX], t[400];
+    char name[CPL_NAME_MAX], tr[480], t[sizeof tr + CPL_NAME_MAX];
     const char* f = g_add == ADD_WAIT ? CPL_MSG_ADD_WAIT : g_add == ADD_AGAIN ? CPL_MSG_ADD_AGAIN
                   : g_add == ADD_BUSY ? CPL_MSG_ADD_BUSY : CPL_MSG_ADD_STEPS;
     cpl_name_read(CPL_NAME_TXT, CPL_NAME, name, sizeof name);
+    tr[tr_append(tr, 0, sizeof tr, f)] = 0;
+    f = tr;
     unsigned n = 0;   /* f with its one %s (or none) filled; the texts and a name fit t */
     for (; *f && !(f[0] == '%' && f[1] == 's'); ++f) t[n++] = *f;
     if (*f) { n = put_str(t, n, name); n = put_str(t, n, f + 2); }
     t[n] = 0;
+    ui_tr(app, MODEL_ADD_TITLE, CPL_MSG_PHONES_ADD);
     ui(app, MODEL_ADD_TEXT, t);
-    ui(app, MODEL_ADD_NEXT, g_add == ADD_WAIT || g_add == ADD_AGAIN ? CPL_MSG_ADD_WAITING : CPL_MSG_ADD_NEXT);
+    ui_tr(app, MODEL_ADD_NEXT, g_add == ADD_WAIT || g_add == ADD_AGAIN ? CPL_MSG_ADD_WAITING : CPL_MSG_ADD_NEXT);
 }
 static void add_open(void* app, int state) {
     g_add = state;
@@ -6023,13 +6039,13 @@ static void pair_poll() {
 }
 /* The page for the code waiting now; open: bring it on screen if it is a new one. */
 static void pair_show(void* app, int open) {
-    char code[7], name[BT_PHONE_NAME], t[BT_PHONE_NAME + 128];   /* the name and the texts around it */
+    char code[7], name[BT_PHONE_NAME], t[BT_PHONE_NAME + 192];   /* the name and the texts around it */
     int r = bt_phones_pairing(code, name);
     if (!r) {
         if (g_pair_shown) {   /* gone unanswered: no answer in time, or the iPhone ended it */
             g_pair_shown = 0;
             clog("pairing: the code left the page unanswered");
-            ui(app, MODEL_PAIR_TEXT, CPL_MSG_PAIR_ENDED);
+            ui_tr(app, MODEL_PAIR_TEXT, CPL_MSG_PAIR_ENDED);
             ui(app, MODEL_PAIR_CODE, "");
         }
         return;
@@ -6038,16 +6054,18 @@ static void pair_show(void* app, int open) {
     g_pair_shown = r;
     /* the text, an Info label: "Pairing with <name>. Does the iPhone show the code below?"; under it the code on a line
      * of its own (a plain label, so it stands apart from the text), then Yes / No */
-    unsigned n = put_str(t, put_str(t, 0, CPL_MSG_PAIR_WITH), name[0] ? name : CPL_MSG_PAIR_NONAME);
-    n = put_str(t, put_str(t, n, ". "), CPL_MSG_PAIR_ASK);
+    unsigned n = tr_append(t, 0, sizeof t, CPL_MSG_PAIR_WITH);
+    n = name[0] ? put_str(t, n, name) : tr_append(t, n, sizeof t, CPL_MSG_PAIR_NONAME);
+    n = tr_append(t, put_str(t, n, ". "), sizeof t, CPL_MSG_PAIR_ASK);
     t[n] = 0;
+    ui_tr(app, MODEL_PAIR_TITLE, CPL_MSG_PAIR_TITLE);
     ui(app, MODEL_PAIR_TEXT, t);
-    n = put_str(t, 0, CPL_MSG_PAIR_CODE);
+    n = tr_append(t, 0, sizeof t, CPL_MSG_PAIR_CODE);
     for (int i = 0; i < 6 && code[i]; ++i) { if (i == 3) t[n++] = ' '; t[n++] = code[i]; }
     t[n] = 0;
     ui(app, MODEL_PAIR_CODE, t);
-    ui(app, MODEL_PAIR_YES, CPL_MSG_PAIR_YES);
-    ui(app, MODEL_PAIR_NO, CPL_MSG_PAIR_NO);
+    ui_tr(app, MODEL_PAIR_YES, CPL_MSG_PAIR_YES);
+    ui_tr(app, MODEL_PAIR_NO, CPL_MSG_PAIR_NO);
     if (fresh && open) { clog("pairing: the code page opened"); host_trigger(app, EVENT_PAIR); }
 }
 static void pair_job(void* app) { if (app) pair_show(app, 1); }
