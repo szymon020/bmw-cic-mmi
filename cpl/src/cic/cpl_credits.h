@@ -1,6 +1,7 @@
 /* The names on the Credits page, a row each, in the order shown (UTF-8): the ones the install menu shows while it runs.
- * Its own list is in com/instmenu/src/instmenu.c: keep the two in step, but for szymon020, here with the full name too
- * on purpose (the install menu's font has no accents). */
+ * Its own list is kBg in com/instmenu/src/instmenu.c, stored encoded, so no name is found there with grep; bg() decodes
+ * it. Keep the two in step, but for szymon020, here with the full name too on purpose (the install menu's font has no
+ * accents). */
 #ifndef CPL_CREDITS_H
 #define CPL_CREDITS_H
 
