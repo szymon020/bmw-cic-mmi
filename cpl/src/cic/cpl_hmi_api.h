@@ -36,6 +36,7 @@ enum {
     CPL_PAIR_NO,
     CPL_ADD_SHOW,         /* the "Add a phone" page (the steps before the code) is shown */
     CPL_ADD_NEXT,         /* its Next: Bluetooth on, the known phones kept out, waiting for the new one */
+    CPL_CREDITS_OPEN,     /* not a phone: the Credits button on the CarPlay page */
     CPL_PHONE_ROW = 16    /* + the row of the list pressed */
 };
 #define CPL_PHONE_ROWS 16 /* every phone the Bluetooth stack keeps */

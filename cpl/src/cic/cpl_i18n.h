@@ -73,6 +73,11 @@ static unsigned cpl_word_put(char *out, unsigned len, unsigned cap, int word, in
     return len;
 }
 
+/* The Credits button and its page's title, also in CPPlugin.so: one text per CPL_LANG_*. */
+static const char kCplCredits[CPL_LANGS][20] = {
+    "Credits", "Mitwirkende", "Crédits", "Crediti", "Créditos", "Credits", "Créditos", "Współtwórcy", "Участники", "制作人员"
+};
+
 #ifndef CPL_I18N_SHIM_ONLY
 /* Group 2, only in libcicplay.so: everything else the page can show. A row: the English, then the eight translations
  * in one string, separated by '|', in the order de|fr|it|es|nl|pt|pl|ru|zh-Hans. */

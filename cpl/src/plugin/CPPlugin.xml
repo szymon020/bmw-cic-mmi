@@ -1,5 +1,5 @@
 <?xml version='1.0' encoding='utf-8'?>
-<!-- IDs must match CPPlugin.cpp; those libcicplay fills (the Settings, Dark mode, Phones and pairing pages) also cpl_hmi.cpp. -->
+<!-- IDs must match CPPlugin.cpp; those libcicplay fills (the Settings, Dark mode, Phones, pairing and Credits pages) also cpl_hmi.cpp. -->
 <pluginApps>
   <pluginApp applicationType="Multimedia" applicationWeight="0" text="Apple CarPlay">
     <actions>
@@ -33,7 +33,9 @@
       <raAction id="521" />
       <raAction id="522" />
       <raAction id="525" />
+      <raAction id="530" />
       <hmiAction id="523" target="600" />
+      <hmiAction id="531" target="90" />
     </actions>
     <models>
       <raDataModel id="382" />
@@ -55,6 +57,9 @@
       <raDataModel id="552" />
       <raDataModel id="553" />
       <raDataModel id="554" />
+      <raDataModel id="533" />
+      <raDataModel id="534" />
+      <raListModel id="535" />
       <raBoolModel id="560" value="FALSE" />
       <raBoolModel id="561" value="FALSE" />
       <raBoolModel id="562" value="FALSE" />
@@ -82,10 +87,16 @@
           <button id="22" action="387" text="Disconnect" model="441" />
           <button id="25" action="610" text="Phones" />
           <button id="28" action="520" text="Settings" model="442" />
+          <button id="29" action="530" text="Credits" model="533" />
           <label id="27" text="" model="386">
             <properties><property id="2" value="false" /></properties>
           </label>
           <label id="23" text="" model="382" />
+        </components>
+      </hmiState>
+      <hmiState id="90" text="Credits" textModel="534">
+        <components>
+          <list id="91" model="535" />
         </components>
       </hmiState>
       <hmiState id="600" text="Settings" textModel="550">
@@ -158,6 +169,7 @@
       <actionEvent id="664" action="663" />
       <actionEvent id="407" action="404" />
       <actionEvent id="524" action="523" />
+      <actionEvent id="532" action="531" />
     </events>
   </pluginApp>
 </pluginApps>

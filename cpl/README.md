@@ -118,10 +118,10 @@ touches; if it cannot be written, the mark stays on the choice before.
 
 ## Settings on the CIC (Settings button)
 
-The CarPlay page has four buttons, Connect, Disconnect, Phones and **Settings**, then a blank line and the status line
-("Waiting" while there is nothing else to say). Settings opens a page with two rows, each with BMW's own checkbox, and
-the **Dark mode** row (see [Dark mode](#dark-mode)): pushing a checkbox row switches it on or off, and the page stays
-open. Back goes to the CarPlay page:
+The CarPlay page has five buttons, Connect, Disconnect, Phones, **Settings** and Credits (the names the install menu
+shows), then a blank line and the status line ("Waiting" while there is nothing else to say). Settings opens a page with
+two rows, each with BMW's own checkbox, and the **Dark mode** row (see [Dark mode](#dark-mode)): pushing a checkbox row
+switches it on or off, and the page stays open. Back goes to the CarPlay page:
 
 | Row | File in `/mnt/hbdebug/cpl` | Takes effect |
 | --- | --- | --- |

@@ -136,6 +136,8 @@ enum {
     MODEL_BTN_FIRST = 440,   /* 440..442: button labels, in CPL_W_BTN_* order */
     ACTION_SET_FIRST = 520, ACTION_SET_ROWS = 3,   /* 520..522: Settings and its rows (cicplay_hmi_settings 0..2) */
     ACTION_SET_DARK = 525, ACTION_SET_COUNT = 4,   /* Settings' Dark mode row: cicplay_hmi_settings 3 */
+    ACTION_CREDITS = 530, MODEL_CREDITS = 533, MODEL_CREDITS_TITLE = 534,   /* the Credits button, its page's title */
+    EVENT_CREDITS = 532, MODEL_CREDITS_LIST = 535,   /* libcicplay's */
     PAGE_MAIN = 20, PAGE_MAIN_FIRST = 21,
     CP_SCREEN = 410, CP_KEYS = 411,
     CP_EVENT_VISIBLE = 11, CP_PARAM_VISIBLE = 23,
@@ -351,6 +353,8 @@ static void sh_buttons(void* a) {
         sh_ui(a, MODEL_BTN_FIRST + i, b);
     }
     sh_ui(a, MODEL_GAP, " ");
+    sh_ui(a, MODEL_CREDITS, kCplCredits[sh_lang]);
+    sh_ui(a, MODEL_CREDITS_TITLE, kCplCredits[sh_lang]);
 }
 static void sh_trigger_event(void* a, unsigned e) {
     if (a && sh_menu_loaded) static_cast<bmw::PluginApp*>(a)->triggerEvent(e);
@@ -1264,6 +1268,7 @@ extern "C" void* cpl_create(bmw::IDispatcher& dispatcher, const char* name,
     }
     for (int m = 0; m < DARK_MODES; ++m) { Handler h; h.object = &sh_dark_obj[m]; h.stub = &onDark; app->addHandler(ACTION_DARK_FIRST + m, h); }
     sh_add(app, ACTION_PHONES, &onPhones<CPL_PHONES_OPEN>);
+    sh_add(app, ACTION_CREDITS, &onPhones<CPL_CREDITS_OPEN>);
     sh_add(app, ACTION_PHONE_LIST, &onPhoneRow);
     sh_add(app, ACTION_PHONE_ADD, &onPhones<CPL_PHONES_ADD>);
     sh_add(app, ACTION_PHONE_CONNECT, &onPhones<CPL_PHONE_CONNECT>);
