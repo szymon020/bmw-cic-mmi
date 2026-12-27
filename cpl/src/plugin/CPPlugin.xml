@@ -61,7 +61,7 @@
       <raDataModel id="555" />
       <raDataModel id="533" />
       <raDataModel id="534" />
-      <raListModel id="535" />
+      <raDataModel id="535" modelType="Info" />
       <raBoolModel id="560" value="FALSE" />
       <raBoolModel id="561" value="FALSE" />
       <raBoolModel id="562" value="FALSE" />
@@ -99,7 +99,7 @@
       </hmiState>
       <hmiState id="90" text="Credits" textModel="534">
         <components>
-          <list id="91" model="535" />
+          <label id="91" text="" model="535" />
         </components>
       </hmiState>
       <hmiState id="600" text="Settings" textModel="550">
