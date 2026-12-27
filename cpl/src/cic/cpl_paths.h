@@ -194,6 +194,10 @@
  * lead stays latencyMs - CPL_HOLD_OUT_MS so the hold covers Wi-Fi jitter. */
 #define CPL_DRA300_MS 300
 #define CPL_DRA300_PACKS 16
+/* Volume boost of the media (Settings): 3, 6 or 9 dB; 0, no file or anything
+ * else = off. Read when decoder 3's writer starts; a choice on the settings
+ * page acts at once. Media only: voice and prompts never go through it. */
+#define CPL_MEDIA_GAIN_TXT CPL_DIR "/media_gain_db.txt"
 #define CPL_HOLD_OUT_MS                                                        \
   200 /* airplay_config.buffered_lead_ms: what the playout hold leaves of      \
          audioLatencyMs to the output (lead = latencyMs - this) */

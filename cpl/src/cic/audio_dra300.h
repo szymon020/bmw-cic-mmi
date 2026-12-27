@@ -18,6 +18,8 @@
  *   - AAC-LC stereo at 44.1 / 48 kHz: dra_out_push_aac takes the phone's access units and decoder 3 decodes them (dra300_aac.h has the queue and the drift). The session is closed and opened again for
  *     the other codec when the media changes between units and frames. It fails as the PCM does: the session is closed
  *     and opened again with the same growing delay;
+ *   - volume boost (media_gain_db.txt, off by default): a gain with a peak limiter on the finished pack (PCM only:
+ *     while it is set, audio_dsp.c has the AAC-LC decoded on the SH4);
  *   - idle: nothing for idle_stop_ms -> decoder closed with mmipc_writer's end of stream; opened
  *     again by the next packet; a failed open is retried with a growing delay. */
 #ifndef CIC_AUDIO_DRA300_H
@@ -70,11 +72,19 @@ void dra_out_push_be(struct dra_out *d, const uint8_t *be, size_t frames, int ch
 void dra_out_push_lr(struct dra_out *d, const int16_t *l, const int16_t *r, size_t frames);
 /* 1: AAC-LC stereo at this rate goes to the DSP's decoder (44100 and 48000 Hz). */
 int dra_out_takes_aac(const struct dra_out *d, int rate);
+/* 1: a volume boost is set. It works on PCM: AAC-LC then has to be decoded before it comes here. */
+int dra_out_boosting(void);
 /* One AAC-LC access unit of the current owner (2 channels, no ADTS), when dra_out_takes_aac says so; au NULL: one that
  * was lost. One the DSP may not get goes out as silence. Never blocks. */
 void dra_out_push_aac(struct dra_out *d, int rate, const uint8_t *au, size_t len);
 /* A new owner, or the owner flushed: what is queued is dropped, the media primes again. */
 void dra_out_restart(struct dra_out *d, const char *why);
+
+/* Volume boost of the media, any thread, acts at once (no file, no lock): 0 (off), 3, 6 or 9 dB; anything else is off. */
+void dra_out_boost(int db);
+/* 1 while a prompt plays over the music (0x58 granted): the boost is off, so the CIC turns the music down to the level
+ * it would have without one. */
+void dra_out_prompt(int on);
 
 /* Session start (CPPlugin, before auxsrc and cicaalive): opens decoder 3 and closes it again, nothing
  * played. 0 = it opened and started (WAVE 48 kHz), < 0 = it did not (the reason is logged; the state is
