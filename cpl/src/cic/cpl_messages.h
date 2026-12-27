@@ -38,7 +38,9 @@
 /* ---- Status line while there is nothing else to say ---- */
 #define CPL_MSG_IDLE "Waiting"
 
-/* ---- Settings page (the Settings button): its rows and the note under them ---- */
+/* ---- Settings pages (the Settings button): the rows, the boost that is off and the note under the rows ---- */
+#define CPL_MSG_S_GAIN "Volume boost"
+#define CPL_MSG_S_OFF "Off"
 #define CPL_MSG_S_LOGS "Logging"
 #define CPL_MSG_S_AUTO "Auto-open"
 #define CPL_MSG_S_POPUPS "CIC messages" /* the CIC's popups over CarPlay (popups.on) */

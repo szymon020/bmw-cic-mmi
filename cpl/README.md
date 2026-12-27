@@ -128,27 +128,32 @@ They are read on every CIC version CarPlay supports; in a car they have been tes
 ## Settings on the CIC (Settings button)
 
 The CarPlay page has four buttons, Connect, Disconnect, Phones and **Settings**, then a blank line and the status line
-("Waiting" while there is nothing else to say). Settings opens a page with three rows, each with BMW's own checkbox, and
-the **Dark mode** row (see [Dark mode](#dark-mode)): pushing a checkbox row switches it on or off, and the page stays
-open. Back goes to the CarPlay page:
+("Waiting" while there is nothing else to say). Settings opens a page with five rows. **Volume boost** shows its
+value; pushing it opens a page with Off, +3, +6 and +9 dB, BMW's own tick on the current one. Pushing one picks it and
+the page stays open, so the next one can be tried right away. Logging, Auto-open and CIC messages have BMW's own
+checkbox: pushing one switches it on or off, and the page stays open. **Dark mode** opens its page (see
+[Dark mode](#dark-mode)). Back goes up one page:
 
 | Row | File in `/mnt/hbdebug/cpl` | Takes effect |
 | --- | --- | --- |
+| Volume boost | `media_gain_db.txt` (`3`, `6` or `9`) | at once |
 | Logging | `logs.on` (on) | `plugin.log` at once, the session's logs (`cicplay.log` and the rest) from the next Connect |
 | Auto-open | `autostart.off` (off) | at once |
 | CIC messages | `popups.on` (on) | the next time CarPlay is shown (see [below](#cic-messages-over-carplay)) |
 
 The tick is how the setting really is: if its file cannot be written or removed, the setting and its tick stay as they
-were and the line under the rows says "Not saved". If auto-open cannot run, its row says why: "Auto-open (crash)",
+were (the boost goes back to the one in the file) and the line under the rows, on either page, says "Not saved". If
+auto-open cannot run, its row says why: "Auto-open (crash)",
 "(noHMI)", "(noUSB)" or "(pause)"; after a crash and while paused its tick is off. Auto-open is the
 same switch as **Auto-open** in the install menu's **Config**. Everything else is set from the stick (the install menu or
-[`CPLSET/`](#settings-on-the-stick-cplset)). A stick installed later also sets these three: `autostart.off` as the stick
-has it, `logs.on` and `popups.on` only when the stick has them.
+[`CPLSET/`](#settings-on-the-stick-cplset)). A stick installed later also sets these four: `autostart.off` and
+`media_gain_db.txt` as the stick has them, `logs.on` and `popups.on` only when the stick has them.
 
-The page is a plain RHMI state. Its rows are `checkbox` components: `model` is a `raBoolModel` (the tick, sent with
+The pages are plain RHMI states. Logging, Auto-open and CIC messages are `checkbox` components, the boosts `radiobutton`:
+`model` is a `raBoolModel` (the tick, sent with
 `PluginApp::updateModel(unsigned, bool)`), `textModel` the text. HmiMain does not move the tick when a row is pushed, it
 only shows the model. The blank line and the "Not saved" line are labels with property 2 (selectable) off, as in BMW's own
-pages, so the knob passes over them. The page's title is its hmiState's `textModel`, so it can be translated, with the English title in
+pages, so the knob passes over them. A page's title is its hmiState's `textModel`, so it can be translated, with the English title in
 `text`. The texts and ticks come from libcicplay.so, which the Settings button loads as Connect does; should HmiMain lack
 that `updateModel`, a row that is on has a `*` before its name.
 
@@ -160,7 +165,7 @@ it, and `switches.list` itself stays on the stick. `CPLINSTALL.TXT` lists each f
 removed as `SWITCH_REMOVED`.
 
 Most files are only ever copied: a stick without one leaves the CIC's copy as it is. `nosvs.on` and the files named in
-`switches.list` (the stick names `maxfps.txt` and `autostart.off`) follow the stick both ways: one the stick does not
+`switches.list` (the stick names `maxfps.txt`, `autostart.off` and `media_gain_db.txt`) follow the stick both ways: one the stick does not
 have is removed from the CIC, but not `nosvs.on` on a CIC without the voice control FSC (see its row).
 
 | File | What it sets | No file on the CIC |
@@ -172,10 +177,11 @@ have is removed from the CIC, but not `nosvs.on` on a CIC without the voice cont
 | `offdelay.txt` | the seconds from the car switched off to CarPlay's disconnect, 0 to 30, rounded down to a step of 5 | `5` |
 | `logs.on` | **Logging**, see [Settings](#settings-on-the-cic-settings-button). The stick has one. Past 4 MB a log becomes `<name>.old`, in place of the one before, and a new one begins | off |
 | `autostart.off` | **Auto-open** off, see [Settings](#settings-on-the-cic-settings-button). A stick without it turns Auto-open on | Auto-open on |
+| `media_gain_db.txt` | **Volume boost** in dB, `3`, `6` or `9`, see [Settings](#settings-on-the-cic-settings-button). A stick without it, as this one, turns the boost off | off |
 | `popups.on` | [CIC messages over CarPlay](#cic-messages-over-carplay) | off |
 | `apnnav.on` | the experimental navigation prompts on Asian CICs, see [Troubleshooting](#troubleshooting) | off |
 | `nosvs.on` | makes the CIC act as if its voice control FSC (`00170001.swt`) were there; the `SVS` coding is still needed. The installer creates it by itself on a CIC without that file (`CPLINSTALL.TXT`: `SVS_FSC_MISSING`, then `SWITCH_AUTO nosvs.on`, or `SWITCH_KEEP nosvs.on` when an empty one is there already) | off |
-| `switches.list` | file names, one per line, that follow the stick both ways as above. Without it `maxfps.txt` and `autostart.off` are not copied at all | (stays on the stick) |
+| `switches.list` | file names, one per line, that follow the stick both ways as above. Without it `maxfps.txt`, `autostart.off` and `media_gain_db.txt` are not copied at all | (stays on the stick) |
 
 The install menu's **Config** also sets Auto-open, `drive.txt`, `offdelay.txt` and `apnnav.on`, on the CIC and on the
 stick ([install menu](../com/instmenu/README.md)). `name.txt`, `drive.txt`, `maxfps.txt`, `offdelay.txt` and

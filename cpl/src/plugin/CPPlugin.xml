@@ -27,6 +27,12 @@
       <raAction id="393" />
       <raAction id="394" />
       <hmiAction id="404" target="30" />
+      <raAction id="710" />
+      <raAction id="711" />
+      <raAction id="712" />
+      <raAction id="713" />
+      <raAction id="714" />
+      <hmiAction id="715" target="730" />
       <hmiAction id="403" target="410" />
       <raAction id="411" />
       <raAction id="520" />
@@ -65,6 +71,16 @@
       <raBoolModel id="564" value="FALSE" />
       <raBoolModel id="565" value="FALSE" />
       <raBoolModel id="566" value="FALSE" />
+      <raDataModel id="717" />
+      <raDataModel id="718" />
+      <raDataModel id="719" />
+      <raDataModel id="720" />
+      <raDataModel id="721" />
+      <raDataModel id="722" />
+      <raBoolModel id="723" value="FALSE" />
+      <raBoolModel id="724" value="FALSE" />
+      <raBoolModel id="725" value="FALSE" />
+      <raBoolModel id="726" value="FALSE" />
       <raDataModel id="636" />
       <raDataModel id="637" />
       <raDataModel id="639" />
@@ -100,6 +116,7 @@
       </hmiState>
       <hmiState id="600" text="Settings" textModel="550">
         <components>
+          <button id="736" action="710" text="Volume boost" model="717" />
           <checkbox id="602" action="521" model="560" textModel="551" />
           <checkbox id="603" action="522" model="561" textModel="552" />
           <checkbox id="606" action="526" model="566" textModel="555" />
@@ -154,6 +171,17 @@
           <label id="35" text="" model="399" />
         </components>
       </hmiState>
+      <hmiState id="730" text="Volume boost" textModel="718">
+        <components>
+          <radiobutton id="731" action="711" model="723" textModel="719" />
+          <radiobutton id="732" action="712" model="724" textModel="720" />
+          <radiobutton id="733" action="713" model="725" textModel="721" />
+          <radiobutton id="734" action="714" model="726" textModel="722" />
+          <label id="735" text="" model="553">
+            <properties><property id="2" value="false" /></properties>
+          </label>
+        </components>
+      </hmiState>
       <terminalUI id="410" action="411" text="Apple CarPlay">
         <properties><property id="26" value="2,0,8" /></properties>
         <components />
@@ -168,6 +196,7 @@
       <actionEvent id="658" action="652" />
       <actionEvent id="664" action="663" />
       <actionEvent id="407" action="404" />
+      <actionEvent id="716" action="715" />
       <actionEvent id="524" action="523" />
     </events>
   </pluginApp>

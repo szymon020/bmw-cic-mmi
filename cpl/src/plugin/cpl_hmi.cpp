@@ -126,6 +126,8 @@ int cicplay_prompt_wanted(void);
 void cicplay_prompt_connection(int);
 int cicplay_dra300_probe(void);
 int cicplay_audio_state(void);
+int cicplay_media_boost_file(void);
+void cicplay_media_boost(int);
 int cicplay_rgb_offered(void);
 int cicplay_rgb_start(void);
 int cicplay_rgb_poll(void);
@@ -6975,23 +6977,33 @@ static int ao_set(int on) {
     clog("Auto-open off");
     return 1;
 }
-/* ---------------- Settings button and its page (CPPlugin.xml 520..526, 550..561, 566, 600..606) ---------------- */
-/* Main page: Settings (action 520) opens page 600 with its actionEvent (triggerEvent, as page 410 is): Logging (521)
- * Auto-open (522) and CIC messages (526, popups.on), one press on or off, Dark mode (525, "Dark mode: <choice>"), which opens the "Dark mode" page,
- * and a note that is only there when a change could not be saved. The rows switched by a press are
- * BMW's checkboxes: model is a raBoolModel, the tick, textModel the text. HmiMain does not move the tick on a press, it
- * only shows the model, so the tick is what this code last sent: how the setting really is. The page's title is its
- * hmiState's textModel; its text= is the English one. Runs on the HMI thread (CPPlugin.so's onSetting). */
+/* ---------------- Settings button and its pages (CPPlugin.xml 520..526, 550..561, 566, 600..606; the boost 710..736) ---- */
+/* Main page: Settings (action 520) opens page 600: Volume boost (710) with its value, Logging (521), Auto-open (522) and
+ * CIC messages (526, popups.on), one press on or off, Dark mode (525, "Dark mode: <choice>"), which opens the "Dark mode"
+ * page, and a note that is only there when a change could not be saved. Volume boost opens page 730 (711..714: off, 3, 6,
+ * 9 dB, and the same note); it stays open after a choice, and Back shows page 600 with the new value: set_send fills in
+ * both pages, HmiMain asks for nothing on Back. Pages are opened with their actionEvent (triggerEvent, as page 410 is).
+ * The rows switched by a press are BMW's checkboxes, the boosts its radiobuttons: model is a raBoolModel, the tick,
+ * textModel the text. HmiMain does not move the tick on a press, it only shows the model, so the tick is what this code
+ * last sent: how the setting really is. A page's title is its hmiState's textModel; its text= is the English one. Runs on
+ * the HMI thread (CPPlugin.so's onSetting). The boost acts at once; its file is written by gain_writer, a thread of its
+ * own, so a sleeping HDD does not hold up a try by ear. */
 enum {
-    SET_ACTIONS = 5,                                                           /* 520..522, then 525, 526 (CPPlugin.so's 3, 4) */
+    SET_GAIN_N = 4, SET_ACTIONS = 6 + SET_GAIN_N,      /* 520..522, then 525, 526 (CPPlugin.so's 3, 4), then 710..714 (5..9) */
     SET_M_TITLE = 550, SET_M_LOGS = 551, SET_M_AUTO = 552, SET_M_NOTE = 553, SET_M_DARK = 554,   /* texts */
     SET_M_POPUPS = 555,
     SET_T_LOGS = 560, SET_T_AUTO = 561, SET_T_POPUPS = 566,                    /* ticks */
-    SET_EV_PAGE = 524                                                          /* actionEvent 524 -> hmiAction 523 -> page 600 */
+    SET_M_GAIN = 717, SET_M_GAIN_TITLE = 718, SET_M_GAIN_N = 719,              /* the boost: its row; page 730's title, 719..722 */
+    SET_T_GAIN_N = 723,                                                        /* its ticks, 723..726 */
+    SET_EV_PAGE = 524, SET_EV_GAIN = 716    /* actionEvent 524 -> hmiAction 523 -> page 600; 716 -> 715 -> page 730 */
 };
+static volatile int g_set_gain = 0;      /* the boost, dB */
 static volatile int g_set_auto = 0;      /* auto-open's tick */
 static volatile int g_set_failed = 0;    /* the last change could not be saved */
-static volatile int g_set_shown = 0;     /* the page has been filled in once */
+static volatile int g_set_shown = 0;     /* the pages have been filled in once */
+static unsigned long g_set_mtx[16];
+static volatile int g_set_mtx_ready = 0;
+static int g_gain_want = -1, g_gain_busy = 0;   /* under g_set_mtx: the boost waiting for gain_writer, -1 none; it runs */
 
 /* A row's tick; b: the start of its text, a '*' if HmiMain cannot be told the tick. */
 static unsigned set_tick(void* app, unsigned model, int on, char* b, unsigned cap) {
@@ -7006,11 +7018,36 @@ static unsigned set_auto_why(char* b, unsigned n, unsigned cap) {
     n = cpl_set_put(b, n, cap, w, g_lang);
     return put_cap(b, n, cap, ")");
 }
-static void set_send(void* app) {
+static unsigned set_gain_put(char* b, unsigned n, unsigned cap, int db) {
+    if (!db) return cpl_set_put(b, n, cap, CPL_S_OFF, g_lang);
+    n = put_cap(b, n, cap, "+");
+    if (n + 12 < cap) n = put_int(b, n, db);
+    return put_cap(b, n, cap, " dB");
+}
+/* all 0: only what another boost changes. HmiMain draws the page again for every model it is sent, changed or not. */
+static void set_send(void* app, int all) {
     char b[200];
+    int gain = g_set_gain;
+    unsigned n;
+    for (int i = 0; i < SET_GAIN_N; ++i) {
+        int on = gain == 3 * i, sent = host_tick(app, SET_T_GAIN_N + i, on);
+        if (sent && !all) continue;
+        n = sent || !on ? 0 : put_cap(b, 0, sizeof b, "* ");
+        b[set_gain_put(b, n, sizeof b, 3 * i)] = 0;
+        ui(app, SET_M_GAIN_N + i, b);
+    }
+    n = cpl_set_put(b, 0, sizeof b, CPL_S_GAIN, g_lang);
+    b[n] = 0;
+    if (all) ui(app, SET_M_GAIN_TITLE, b);
+    n = put_cap(b, n, sizeof b, ": ");
+    b[set_gain_put(b, n, sizeof b, gain)] = 0;
+    ui(app, SET_M_GAIN, b);
+    b[g_set_failed ? cpl_set_put(b, 0, sizeof b, CPL_S_NOT_SAVED, g_lang) : put_cap(b, 0, sizeof b, " ")] = 0;
+    ui(app, SET_M_NOTE, b);
+    if (!all) return;
     b[cpl_word_put(b, 0, sizeof b, CPL_W_BTN_SETTINGS, g_lang)] = 0;
     ui(app, SET_M_TITLE, b);
-    unsigned n = set_tick(app, SET_T_LOGS, g_logs, b, sizeof b);
+    n = set_tick(app, SET_T_LOGS, g_logs, b, sizeof b);
     b[cpl_set_put(b, n, sizeof b, CPL_S_LOGS, g_lang)] = 0;
     ui(app, SET_M_LOGS, b);
     n = set_tick(app, SET_T_AUTO, g_set_auto, b, sizeof b);
@@ -7023,17 +7060,15 @@ static void set_send(void* app) {
     n = tr_append(b, 0, sizeof b, CPL_MSG_DARK_ROW);
     b[tr_append(b, n, sizeof b, kDarkText[g_dark_mode])] = 0;
     ui(app, SET_M_DARK, b);
-    b[g_set_failed ? cpl_set_put(b, 0, sizeof b, CPL_S_NOT_SAVED, g_lang) : put_cap(b, 0, sizeof b, " ")] = 0;
-    ui(app, SET_M_NOTE, b);
 }
-/* Called after every change, by the HMI thread and the auto-open thread: the one that sees another's change come in
- * meanwhile sends again, so the page never keeps an older state. */
+/* Called after every change, by the HMI thread, the auto-open thread and gain_writer: the one that sees another's
+ * change come in meanwhile sends again, so the pages never keep an older state. */
 static volatile unsigned g_set_gen = 0;
-static void set_show(void* app) {
+static void set_show(void* app, int all = 1) {
     if (!app) return;
     unsigned gen;
     ++g_set_gen;
-    do { gen = g_set_gen; set_send(app); } while (gen != g_set_gen);
+    do { gen = g_set_gen; set_send(app, all); } while (gen != g_set_gen);
 }
 /* Auto-open thread: its state changed, perhaps on its own (paused after failed starts). */
 static void set_auto_changed() {
@@ -7048,6 +7083,61 @@ static void set_read() {
     if (off == g_ao_off) return;
     g_ao_off = off;
     if (g_ao_state != AO_CRASH && g_ao_state != AO_PAUSED) g_ao_state = off ? AO_OFF : AO_WAIT;
+}
+/* tmp + rename, so the file is either the old one or the new one, never half written. 1 ok. */
+static int gain_write(int db) {
+    static const char kTmp[] = CPL_DIR "/settings.tmp";
+    char t[16]; unsigned n = put_int(t, 0, db); t[n++] = '\n';
+    int f = open(kTmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (f < 0) return 0;
+    int ok = write(f, t, n) == (int)n && fsync(f) == 0;
+    if (close(f) != 0) ok = 0;
+    if (ok && rename(kTmp, CPL_MEDIA_GAIN_TXT) == 0) return 1;
+    unlink(kTmp);
+    return 0;
+}
+/* The boost could not be saved: back to the one in the file, which is also what the next Connect uses. */
+static void gain_failed() {
+    g_set_gain = cicplay_media_boost_file();
+    g_set_failed = 1;
+    cicplay_media_boost(g_set_gain);
+}
+static void* gain_writer(void*) {
+    for (;;) {
+        pthread_mutex_lock(g_set_mtx);
+        int db = g_gain_want; g_gain_want = -1;
+        if (db < 0) g_gain_busy = 0;
+        pthread_mutex_unlock(g_set_mtx);
+        if (db < 0) return 0;
+        int ok = gain_write(db);
+        clog_val(ok ? "settings: written, volume boost dB" : "settings: NOT written, volume boost dB", db);
+        pthread_mutex_lock(g_set_mtx);
+        int newer = g_gain_want >= 0;
+        pthread_mutex_unlock(g_set_mtx);
+        if (newer) continue;                /* a later choice: only its result counts */
+        if (ok) {
+            cicplay_media_boost(db);        /* again: a session started meanwhile read the old file */
+            if (g_set_gain == db) continue; /* shown since the choice */
+            g_set_gain = db;
+        } else gain_failed();
+        set_show(g_app, 0);
+    }
+}
+static void gain_set(int db) {
+    int start = 0, queued = g_set_mtx_ready;
+    g_set_gain = db; g_set_failed = 0;
+    cicplay_media_boost(db);
+    if (queued) {
+        pthread_mutex_lock(g_set_mtx);
+        g_gain_want = db;
+        if (!g_gain_busy) g_gain_busy = start = 1;
+        pthread_mutex_unlock(g_set_mtx);
+    }
+    if (start && spawn(&gain_writer) != 0) {
+        pthread_mutex_lock(g_set_mtx); g_gain_busy = 0; g_gain_want = -1; pthread_mutex_unlock(g_set_mtx);
+        queued = 0;
+    }
+    if (!queued) { clog("settings: volume boost NOT written, no thread for it"); gain_failed(); }
 }
 /* ---- "Dark mode" page, opened by Settings' Dark mode row: BMW's radio buttons, one raBoolModel each, set here after
  * every press as the Settings ticks are (HmiMain only shows the model), so the chosen one is the one saved. A '*' before
@@ -7081,18 +7171,21 @@ static int popups_set(int on) {
     clog(on ? "CIC messages over CarPlay on" : "CIC messages over CarPlay off");
     return 1;
 }
-/* CPPlugin.so's onSetting: i 0..2 = action - 520, 3 = action 525, 4 = 526. Returns 1 when CPPlugin.so is to switch logging (its
- * file and flag). */
+/* CPPlugin.so's onSetting: i 0..2 = action - 520, 3 = action 525, 4 = 526, 5..9 = action - 705. Returns 1 when
+ * CPPlugin.so is to switch logging (its file and flag). */
 static int set_action(void* app, int i) {
     if (i == 0) {
         set_read();
         dark_set(dark_file());
+        int busy = 0;
+        if (g_set_mtx_ready) { pthread_mutex_lock(g_set_mtx); busy = g_gain_busy; pthread_mutex_unlock(g_set_mtx); }
+        if (!busy) g_set_gain = cicplay_media_boost_file();   /* else the file is older than g_set_gain */
         g_set_auto = !ao_is_off(); g_set_failed = 0; g_set_shown = 1;
         set_show(app);
         host_trigger(app, SET_EV_PAGE);
         return 0;
     }
-    if (!g_set_shown) return 0;   /* a row of a page CPPlugin's 520 never filled in */
+    if (!g_set_shown) return 0;   /* a row or choice of a page CPPlugin's 520 never filled in */
     if (i == 1) return 1;         /* then hmi_on_logs */
     if (i == 3) {                 /* Dark mode: its page */
         hmi_on_dark(app, CPL_DARK_SHOW);
@@ -7103,6 +7196,18 @@ static int set_action(void* app, int i) {
         g_set_failed = !popups_set(!file_exists(CPL_POPUPS_ON));
         if (g_set_failed) clog("settings: popups.on NOT written");
         set_show(app);
+        return 0;
+    }
+    if (i == 5) {                 /* Volume boost: its page */
+        if (g_set_failed) { g_set_failed = 0; set_show(app, 0); }   /* a row's note does not belong on the boost page */
+        host_trigger(app, SET_EV_GAIN);
+        return 0;
+    }
+    if (i > 5) {
+        int db = 3 * (i - 6);
+        if (db != g_set_gain) { clog_val("settings: volume boost dB", db); gain_set(db); }
+        else g_set_failed = 0;
+        set_show(app, 0);
         return 0;
     }
     g_set_failed = !ao_set(!g_set_auto);
@@ -7447,6 +7552,7 @@ extern "C" const cpl_hmi_ops* cicplay_hmi_bind(const cpl_hmi_host* host) {
     if (!g_dsp_mtx_ready) g_dsp_mtx_ready = (pthread_mutex_init(g_dsp_mtx, 0) == 0);
     if (!g_stray_mtx_ready) g_stray_mtx_ready = (pthread_mutex_init(g_stray_mtx, 0) == 0);
     if (!g_dsp_mtx_ready || !g_stray_mtx_ready) clog("[cpl.dsp.no_mutex] the DSP link's lock could not be made: its threads run unlocked");
+    if (!g_set_mtx_ready) g_set_mtx_ready = (pthread_mutex_init(g_set_mtx, 0) == 0);
     if (g_ui_mtx_ready) {
         pthread_mutex_lock(g_ui_mtx);
         g_ui_status_sent = 0; g_ui_status_lang = -1; g_ui_status_app = 0;
@@ -7471,7 +7577,7 @@ extern "C" const cpl_hmi_ops* cicplay_hmi_bind(const cpl_hmi_host* host) {
 
 /* Optional exports, found by CPPlugin.so with dlsym (with an older CPPlugin.so they are just not called). */
 
-/* The CIC's mmi.language number. On a change the settings page and the newest status line go out again. */
+/* The CIC's mmi.language number. On a change the settings pages and the newest status line go out again. */
 extern "C" void cicplay_hmi_lang(int cic_lang) {
     g_cic_lang = cic_lang;
     int lang = cpl_lang_from_cic(cic_lang);
