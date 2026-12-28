@@ -12,6 +12,7 @@
 #include <sched.h>
 #endif
 
+#include "net/cp_cycles.h"
 #include "cp_log.h"
 #include "cpl_paths.h"
 #include "dsp_hooks.h"
@@ -22,6 +23,7 @@
 
 #define FIFO_FRAMES 65536u            /* 1.37 s of 48 kHz stereo; a power of two */
 #define CEIL_RATE 48015               /* frames/s: never faster than the CIC clock + 312 ppm */
+#define CEIL_RATE44 44114             /* the same for WAVE 44.1 kHz */
 #define CEIL_BURST 4800               /* frames of credit at least (100 ms) */
 #define PULL_CEIL_BURST_MUL 4u        /* pull startup credit: 4 bursts + 1 pack (16 packs: 682.5 ms), covers the DSP's ~83 ms ring + its 2 pull buffers + 1 burst headroom */
 #define TRIM_SETTLE_US 400000u        /* post-burst/underrun settle window: one clean cut if a burst tail strands the queue */
@@ -35,9 +37,13 @@
 #define RS_TAPS 32                    /* resampler: windowed sinc, this many frames around each output frame */
 #define RS_PHASES 128                 /* steps between two frames in its table; linear in between */
 #define RS_SPARE 20                   /* frames it needs behind a pack: RS_TAPS / 2 + the pack's own drift, spare */
+#define RS44_TAPS 64                  /* 48 to 44.1 kHz and the drift in one step: a longer filter, */
+#define RS44_PHASES 128               /* flat to 20 kHz, -80 dB from 24 kHz on (what folds back stays over 20 kHz) */
+#define RS44_IN 552                   /* FIFO frames a pack takes at most: 504 x 160 / 147, the drift, spare */
 #define RS_ERR_MS 60                  /* further from the target counts as this far: at most 2000 ppm */
 #define RS_SHIFT 8                    /* the error is smoothed again, 1/256 per pack (~2.7 s): the rate moves slowly */
 #define RS_BACK_S 30                  /* an error is taken back over this long */
+#define FAILS_44K1 2                  /* 44.1 kHz sessions in a row that did not open or broke at once: 48 kHz instead */
 #define OPEN_FAILS 3                  /* failed opens in a row: state FAILED (CPPlugin shows it; there is no other path) */
 #define RETRY_MIN_MS 2000
 #define RETRY_MAX_MS 30000
@@ -58,10 +64,11 @@ static uint64_t mono_us(void)
 }
 static uint64_t (*g_dra_now)(void) = mono_us;   /* the host test may set its own */
 
-static void *be_open(const struct dra_out_cfg *cfg)
+static void *be_open(const struct dra_out_cfg *cfg, int rate)
 {
     struct dra300_pcm_cfg pc;
-    dra300_pcm_cfg_default(&pc);       /* 48000 Hz, 2 ch, 16 bit: the only format sent */
+    dra300_pcm_cfg_default(&pc);       /* 2 ch, 16 bit */
+    pc.rate = rate;
     pc.push = 0;                       /* pull: what mmipc_writer does for WAVE; the DSP's own clock */
     pc.reply_ms = cfg->reply_ms;
     pc.pull_packs = cfg->pull_packs;
@@ -142,12 +149,17 @@ struct dra_out {
     uint64_t trim_settle_at;         /* 0: disarmed; else deadline for one clean post-burst settle cut */
     int32_t ema;                     /* smoothed FIFO level, frames << 8 */
     float *rs;                       /* resampler table: RS_PHASES + 1 rows of RS_TAPS */
+    float *rs44;                     /* the 44.1 kHz one: RS44_PHASES / 2 + 1 rows of RS44_TAPS (the rest mirrored) */
+    int pcm_rate;                    /* the WAVE session's */
+    int fails44, no44;               /* 44.1 kHz sessions failed in a row; 48 kHz from then on */
+    int64_t rs_drift;                /* 44.1 kHz: the drift's part of the frames taken, 32.32 */
     uint32_t rs_phase;               /* position between two FIFO frames, 0.32 */
     int32_t rs_err;                  /* smoothed distance from the target, frames << 8 */
     uint32_t target, over, band;     /* frames */
     int64_t ceil_burst;              /* frames x 1e6: 4 bursts + 1 pack, at least CEIL_BURST */
     uint32_t burst;                  /* frames the writer hands over at once when a buffer comes back: pull_packs
                                       * packs; the FIFO level swings by that much */
+    uint32_t fburst;                 /* ... in FIFO frames (more of them for a 44.1 kHz session) */
     uint64_t last_media_us;
 
     /* ceiling (token bucket, frames x 1e6) */
@@ -160,12 +172,14 @@ struct dra_out {
     int open_locked;                 /* consecutive rc=29 channel-locked errors: stop blind retries */
     uint64_t pcm_written_sess;       /* PCM frames written in the current open session */
     unsigned long underruns, trims, overflows, drops, inserts, restarts, ceil_waits, wake_signals;
-    uint64_t silence_frames, trim_frames, overflow_frames, pushed, written;
+    uint64_t silence_frames, trim_frames, overflow_frames, pushed, written, written_us;
     unsigned long under_p, drops_p, inserts_p, trims_p, ceil_waits_p;
     uint64_t pushed_p, written_p, silence_p;
     uint32_t lvl_min_p, lvl_max_p;
     uint64_t lvl_sum_p, lvl_n_p;
     uint64_t blocked_max_p;          /* longest write, us */
+    uint64_t dec_ns_p, dec_max_p;    /* decoding units on the SH4, and */
+    uint64_t fill_ns_p, fill_max_p;  /* making packs (the resampler), with the log on */
     uint64_t stat_at;
     /* clock comparison from the session's first STAT on (the start's priming and buffer fill left out): the
      * phone's frames between two packet arrivals, the DSP's between two buffer returns, the drift taken out */
@@ -218,7 +232,7 @@ static void fifo_trim(struct dra_out *d, uint32_t added, uint64_t now)
     uint32_t level = d->f_w - d->f_r;
     if (d->primed)   /* the middle of the packet: half way between the level before and after it */
         d->ema += ((int32_t)((level - added / 2) << 8) - d->ema) >> EMA_SHIFT;
-    if (d->primed && level > d->target + d->burst + d->over) {
+    if (d->primed && level > d->target + d->fburst + d->over) {
         uint32_t k = level - d->target;
         fifo_drop(d, k);
         d->trims++;
@@ -229,16 +243,16 @@ static void fifo_trim(struct dra_out *d, uint32_t added, uint64_t now)
         if (d->trims <= 5 || d->trims % 50 == 0)   /* (every packet while no session is open) */
             LOGW(TAG, "[audio-dra300.late_burst] %lu ms queued, over the target %lu ms + %lu: the oldest %lu ms "
                       "dropped (trim %lu)",
-                 frames_ms(level), frames_ms(d->target), frames_ms(d->burst + d->over), frames_ms(k), d->trims);
+                 frames_ms(level), frames_ms(d->target), frames_ms(d->fburst + d->over), frames_ms(k), d->trims);
     }
 }
 
-/* d->lock held: zero the RS_TAPS/2 resampler history frames preceding d->f_r so a restart or
+/* d->lock held: zero the resampler history frames preceding d->f_r (RS44_TAPS/2: the longer filter's) so a restart or
  * reprime never convolves stale audio from an earlier stream or underrun into the new sound. */
 static void fifo_zero_history(struct dra_out *d)
 {
     uint32_t i;
-    for (i = 1; i <= RS_TAPS / 2; i++) {
+    for (i = 1; i <= RS44_TAPS / 2; i++) {
         int16_t *o = d->fifo + 2 * ((d->f_r - i) & (FIFO_FRAMES - 1));
         o[0] = 0;
         o[1] = 0;
@@ -275,6 +289,37 @@ static void media_codec(struct dra_out *d, int units, int rate)
         dra_aac_set_rate(d->aac, rate);
     else
         dra_aac_clear(d->aac);
+}
+
+/* d->lock held: the WAVE session's rate from its next open on. */
+static void pcm_rate_set(struct dra_out *d, int rate)
+{
+    d->pcm_rate = rate;
+    d->fburst = rate == DRA_RATE44 ? d->burst * 160u / 147u : d->burst;
+    d->rs_phase = 0;
+    d->rs_drift = 0;
+}
+
+void dra_out_pcm_rate(struct dra_out *d, int rate)
+{
+    pthread_mutex_lock(&d->lock);
+    if (!d->rs44 || d->no44)
+        rate = DRA_RATE;
+    if (d->pcm_rate != rate) {
+        pcm_rate_set(d, rate);
+        if (!d->units)
+            d->codec_gen++;
+    }
+    pthread_mutex_unlock(&d->lock);
+}
+
+void dra_out_decoded(struct dra_out *d, uint64_t ns)
+{
+    pthread_mutex_lock(&d->lock);
+    d->dec_ns_p += ns;
+    if (ns > d->dec_max_p)
+        d->dec_max_p = ns;
+    pthread_mutex_unlock(&d->lock);
 }
 
 int dra_out_takes_aac(const struct dra_out *d, int rate) { return d && dra300_aac_format_ok(rate, 2); }
@@ -419,13 +464,115 @@ static float *rs_table(void)
     return t;
 }
 
+/* 48 to 44.1 kHz: a Kaiser windowed sinc (80 dB) that ends at 22.05 kHz, half way between 20 and 24.1 kHz. Row p holds
+ * the taps for the position p / RS44_PHASES; a position in the upper half uses the mirrored row on the mirrored input,
+ * so the table (16.6 KB) stays in the SH4's 32 KB cache. NULL without memory. */
+static double bessel_i0(double x)
+{
+    double s = 1, t = 1;
+    int k;
+    for (k = 1; k < 40 && t > s * 1e-12; k++) {
+        t *= (x / (2 * k)) * (x / (2 * k));
+        s += t;
+    }
+    return s;
+}
+
+static float *rs44_table(void)
+{
+    const double pi = 3.14159265358979324, beta = 7.857, i0b = bessel_i0(beta), fc = 147.0 / 160.0;
+    float *t = malloc((RS44_PHASES / 2 + 1) * RS44_TAPS * sizeof(float)), *c = t;
+    int p, k;
+    for (p = 0; t && p <= RS44_PHASES / 2; p++, c += RS44_TAPS) {
+        double f = (double)p / RS44_PHASES, sum = 0, v[RS44_TAPS];
+        for (k = 0; k < RS44_TAPS; k++) {
+            double x = k - (RS44_TAPS / 2 - 1) - f, w = x / (RS44_TAPS / 2);
+            v[k] = (fabs(x) < 1e-9 ? fc : sin(pi * fc * x) / (pi * x)) *
+                   bessel_i0(beta * sqrt(w * w < 1 ? 1 - w * w : 0)) / i0b;
+            sum += v[k];
+        }
+        for (k = 0; k < RS44_TAPS; k++)
+            c[k] = (float)(v[k] / sum);
+    }
+    return t;
+}
+
+/* FIFO frames a pack needs: what it takes, and the filter's frames behind it. */
+static uint32_t pack_need(const struct dra_out *d)
+{
+    return d->pcm_rate == DRA_RATE44 ? RS44_IN + RS44_TAPS / 2 + 4 : DRA_PACK_FRAMES + RS_SPARE;
+}
+
 static int16_t s16_sat(float v)
 {
     int32_t i = (int32_t)(v >= 0 ? v + 0.5f : v - 0.5f);
     return (int16_t)(i > 32767 ? 32767 : i < -32768 ? -32768 : i);
 }
 
-/* d->lock held, the FIFO holds DRA_PACK_FRAMES + RS_SPARE: one pack at 1 + r FIFO frames per output frame. */
+static void drift_count(struct dra_out *d, int32_t moved)
+{
+    if (moved > 0) {
+        d->drops += (unsigned long)moved;
+        d->drops_p += (unsigned long)moved;
+    } else if (moved < 0) {
+        d->inserts += (unsigned long)-moved;
+        d->inserts_p += (unsigned long)-moved;
+    }
+}
+
+/* The rest of media_resample for a 44.1 kHz session: 160 / 147 x (1 + r) FIFO frames per output frame, unity gain. */
+static void media_resample44(struct dra_out *d, int16_t *out, int32_t r)
+{
+    float x[2 * (RS44_IN + RS44_TAPS + 4)];
+    const int64_t extra = (int64_t)r * 160 / 147;
+    const int64_t step = (int64_t)((13ull << 32) / 147u) + extra;   /* over 1 */
+    int64_t pos = d->rs_phase;
+    uint32_t i, n;
+    int32_t moved;
+    for (i = 0; i < RS44_IN + RS44_TAPS + 4; i++) {
+        const int16_t *s = d->fifo + 2 * ((d->f_r + i - RS44_TAPS / 2) & (FIFO_FRAMES - 1));
+        x[2 * i] = s[0];
+        x[2 * i + 1] = s[1];
+    }
+    for (n = 0; n < DRA_PACK_FRAMES; n++, pos += step) {
+        const uint32_t f = (uint32_t)pos, per = 0xffffffffu / RS44_PHASES + 1, p = f / per;
+        const float g = (float)(int32_t)(f % per) * (RS44_PHASES / 4294967296.0f);
+        const float *in = x + 2 * ((int32_t)n + (int32_t)(pos >> 32) + 1), *a, *b;
+        float l0 = 0, l1 = 0, r0 = 0, r1 = 0;
+        if (p < RS44_PHASES / 2) {
+            a = d->rs44 + p * RS44_TAPS;
+            b = a + RS44_TAPS;
+            for (i = RS44_TAPS; i; i--) {
+                float lv = *in++, rv = *in++, ca = *a++, cb = *b++;
+                l0 += lv * ca;
+                r0 += rv * ca;
+                l1 += lv * cb;
+                r1 += rv * cb;
+            }
+        } else {
+            a = d->rs44 + (RS44_PHASES - p) * RS44_TAPS;
+            b = a - RS44_TAPS;
+            in += 2 * RS44_TAPS;
+            for (i = RS44_TAPS; i; i--) {
+                float rv = *--in, lv = *--in, ca = *a++, cb = *b++;
+                l0 += lv * ca;
+                r0 += rv * ca;
+                l1 += lv * cb;
+                r1 += rv * cb;
+            }
+        }
+        out[2 * n] = s16_sat(l0 + g * (l1 - l0));
+        out[2 * n + 1] = s16_sat(r0 + g * (r1 - r0));
+    }
+    d->rs_phase = (uint32_t)pos;
+    fifo_drop(d, (uint32_t)((int32_t)DRA_PACK_FRAMES + (int32_t)(pos >> 32)));
+    d->rs_drift += extra * DRA_PACK_FRAMES;
+    moved = (int32_t)(d->rs_drift >> 32);
+    d->rs_drift -= (int64_t)moved * ((int64_t)1 << 32);
+    drift_count(d, moved);
+}
+
+/* d->lock held, the FIFO holds pack_need(): one pack at 1 + r FIFO frames per output frame. */
 static void media_resample(struct dra_out *d, int16_t *out)
 {
     float x[2 * (DRA_PACK_FRAMES + RS_TAPS + 4)];
@@ -438,6 +585,10 @@ static void media_resample(struct dra_out *d, int16_t *out)
         err = -max;
     d->rs_err += (err * 256 - d->rs_err) >> RS_SHIFT;
     r = (int32_t)((int64_t)d->rs_err * (int64_t)((1ull << 32) / (DRA_RATE * RS_BACK_S)) / 256);   /* 0.32 */
+    if (d->pcm_rate == DRA_RATE44) {
+        media_resample44(d, out, r);
+        return;
+    }
     for (i = 0; i < DRA_PACK_FRAMES + RS_TAPS + 4; i++) {   /* the frames before f_r are the ones played last */
         const int16_t *s = d->fifo + 2 * ((d->f_r + i - RS_TAPS / 2) & (FIFO_FRAMES - 1));
         x[2 * i] = s[0];
@@ -468,13 +619,7 @@ static void media_resample(struct dra_out *d, int16_t *out)
     moved = (int32_t)(pos >> 32);
     d->rs_phase = (uint32_t)pos;
     fifo_drop(d, (uint32_t)((int32_t)DRA_PACK_FRAMES + moved));
-    if (moved > 0) {
-        d->drops += (unsigned long)moved;
-        d->drops_p += (unsigned long)moved;
-    } else if (moved < 0) {
-        d->inserts += (unsigned long)-moved;
-        d->inserts_p += (unsigned long)-moved;
-    }
+    drift_count(d, moved);
 }
 
 /* Media frames for one pack: from the FIFO (resampled to the DSP's clock) or
@@ -490,10 +635,10 @@ static uint32_t media_take(struct dra_out *d, int16_t *out, uint64_t now)
         int trimmed = 0;
         if (level < start)
             return 0;
-        if (level > start + d->burst + d->band) {
+        if (level > start + d->fburst + d->band) {
             /* more than the writer's wait can explain: a held-back burst after a gap, or what came while no
              * session was open. Starts at the newest target + half a burst (the rest would only add latency). */
-            uint32_t cut = level - (start + d->burst / 2);
+            uint32_t cut = level - (start + d->fburst / 2);
             fifo_drop(d, cut);
             d->trims++;
             d->trims_p++;
@@ -501,8 +646,8 @@ static uint32_t media_take(struct dra_out *d, int16_t *out, uint64_t now)
             if (d->trims <= 5 || d->trims % 50 == 0)
                 LOGW(TAG, "[audio-dra300.late_burst] %lu ms queued at the start: the oldest %lu ms dropped, plays the "
                           "newest %lu ms (trim %lu)",
-                     frames_ms(level), frames_ms(cut), frames_ms(start + d->burst / 2), d->trims);
-            level = start + d->burst / 2;
+                     frames_ms(level), frames_ms(cut), frames_ms(start + d->fburst / 2), d->trims);
+            level = start + d->fburst / 2;
             trimmed = 1;
         }
         d->primed = 1;
@@ -516,8 +661,8 @@ static uint32_t media_take(struct dra_out *d, int16_t *out, uint64_t now)
     }
     if (d->trim_settle_at && now >= d->trim_settle_at) {
         d->trim_settle_at = 0;
-        if (level > d->target + d->burst / 2 + 5u * d->band) {
-            uint32_t keep = d->target + d->burst / 2;
+        if (level > d->target + d->fburst / 2 + 5u * d->band) {
+            uint32_t keep = d->target + d->fburst / 2;
             uint32_t cut = level - keep;
             fifo_drop(d, cut);
             d->trims++;
@@ -532,16 +677,22 @@ static uint32_t media_take(struct dra_out *d, int16_t *out, uint64_t now)
             level = keep;
         }
     }
-    if (level < DRA_PACK_FRAMES + RS_SPARE) {
+    if (level < pack_need(d)) {
         /* underrun: what is there, then silence; primes again */
+        if (d->pcm_rate == DRA_RATE44) {   /* resampled with silence behind it, or it would sound too low */
+            for (i = level; i < pack_need(d); i++)
+                memset(d->fifo + 2 * ((d->f_r + i) & (FIFO_FRAMES - 1)), 0, 2 * sizeof(int16_t));
+            media_resample(d, out);
+            d->f_r = d->f_w;
+            level = level * 147u / 160u;
+        }
         if (level > DRA_PACK_FRAMES)
             level = DRA_PACK_FRAMES;
-        for (i = 0; i < level; i++) {
-            const int16_t *s = d->fifo + 2 * ((d->f_r + i) & (FIFO_FRAMES - 1));
+        for (i = 0; i < level && d->pcm_rate == DRA_RATE; i++) {
+            const int16_t *s = d->fifo + 2 * (d->f_r++ & (FIFO_FRAMES - 1));
             out[2 * i] = s[0];
             out[2 * i + 1] = s[1];
         }
-        fifo_drop(d, level);
         d->primed = 0;
         d->reprime_from_underrun = 1;
         d->trim_settle_at = 0;
@@ -569,7 +720,7 @@ static void quiet_track(struct dra_out *d, const int16_t *out)
             peak = v;
     }
     if (peak < QUIET_PEAK) {
-        d->quiet_frames += DRA_PACK_FRAMES;
+        d->quiet_frames += DRA_PACK_FRAMES * DRA_RATE / (unsigned)d->pcm_rate;
         if (!d->quiet_logged && d->quiet_frames >= ms_frames(QUIET_LOG_MS)) {
             d->quiet_logged = 1;
             LOGI(TAG, "media quiet: the phone's music has peaked under %d for %lu ms", QUIET_PEAK,
@@ -586,6 +737,7 @@ static void quiet_track(struct dra_out *d, const int16_t *out)
 /* One pack of output: media (or silence). */
 static void dra_fill(struct dra_out *d, int16_t *out, uint64_t now)
 {
+    const uint64_t t0 = CP_LOG_ON(CP_LOG_INFO) ? cp_cycles_ns() : 0;
     uint32_t level = d->f_w - d->f_r, gm;
     if (level < d->lvl_min_p)
         d->lvl_min_p = level;
@@ -595,10 +747,16 @@ static void dra_fill(struct dra_out *d, int16_t *out, uint64_t now)
     d->lvl_n_p++;
     gm = media_take(d, out, now);
     if (gm < DRA_PACK_FRAMES) {
-        d->silence_frames += DRA_PACK_FRAMES - gm;
-        d->silence_p += DRA_PACK_FRAMES - gm;
+        d->silence_frames += (DRA_PACK_FRAMES - gm) * DRA_RATE / (unsigned)d->pcm_rate;
+        d->silence_p += (DRA_PACK_FRAMES - gm) * DRA_RATE / (unsigned)d->pcm_rate;
     } else {
         quiet_track(d, out);
+    }
+    if (t0) {
+        const uint64_t ns = cp_cycles_diff(cp_cycles_ns(), t0);
+        d->fill_ns_p += ns;
+        if (ns > d->fill_max_p)
+            d->fill_max_p = ns;
     }
 }
 
@@ -608,15 +766,16 @@ static void dra_fill(struct dra_out *d, int16_t *out, uint64_t now)
 static uint64_t ceiling_wait(struct dra_out *d, uint64_t now)
 {
     int64_t pack = (int64_t)DRA_PACK_FRAMES * 1000000;
+    const int64_t rate = d->pcm_rate == DRA_RATE44 ? CEIL_RATE44 : CEIL_RATE;
     int64_t need;
-    d->tok += (int64_t)(now - d->tok_at) * CEIL_RATE;
+    d->tok += (int64_t)(now - d->tok_at) * rate;
     d->tok_at = now;
     if (d->tok > d->ceil_burst)
         d->tok = d->ceil_burst;
     if (d->ceil_refill) {
         need = (int64_t)d->burst * 1000000;
         if (d->tok < need)
-            return (uint64_t)((need - d->tok) / CEIL_RATE) + 1;
+            return (uint64_t)((need - d->tok) / rate) + 1;
         d->ceil_refill = 0;
         return 0;
     }
@@ -624,7 +783,7 @@ static uint64_t ceiling_wait(struct dra_out *d, uint64_t now)
         return 0;
     d->ceil_refill = 1;
     need = (int64_t)d->burst * 1000000;
-    return (uint64_t)((need - d->tok) / CEIL_RATE) + 1;
+    return (uint64_t)((need - d->tok) / rate) + 1;
 }
 
 /* d->lock held: waits at most us for a wake (the host test replaces it to run its own clock). */
@@ -670,19 +829,23 @@ static void session_close(struct dra_out *d, int play_out_ms, const char *why)
     LOGI(TAG, "decoder 3 session closed (%s)", why);
 }
 
-/* ppm off 48 kHz of frames in us (0 if too short to say) */
-static long ppm_of(uint64_t frames, uint64_t us)
+/* ppm off rate of frames in us (0 if too short to say) */
+static long ppm_of(uint64_t frames, uint64_t us, int rate)
 {
-    int64_t want = (int64_t)us * (DRA_RATE / 1000), got = (int64_t)frames * 1000;   /* frames x 1000 */
+    int64_t want = (int64_t)us * rate / 1000, got = (int64_t)frames * 1000;   /* frames x 1000 */
     if (us < 1000000u)
         return 0;
     return (long)((got - want) * 1000000 / want);
 }
 
+/* ns of span us, in 1/10 % */
+static unsigned long load_of(uint64_t ns, uint64_t span) { return span ? (unsigned long)(ns / span) : 0ul; }
+
 static void stat_line(struct dra_out *d, uint64_t now, const struct dra300_pcm_stats *st, int q)
 {
     uint64_t span = now - d->stat_at;
     long adj = (long)d->drops - (long)d->inserts;
+    const unsigned long dec = load_of(d->dec_ns_p, span), fill = load_of(d->fill_ns_p, span);
     if (!d->base_set) {
         d->base_set = 1;
         d->base_t = now;
@@ -696,21 +859,27 @@ static void stat_line(struct dra_out *d, uint64_t now, const struct dra300_pcm_s
     LOGI(TAG, "STAT %lu ms: queue avg %lu ms (min %lu, max %lu, target %lu, smoothed %ld); phone %lu frames, DSP took "
               "%lu, longest write %lu ms, ceiling waits %lu; underruns %lu, silence %lu ms; drift -%lu/+%lu frames; "
               "trims %lu; clocks over %lu s: phone %+ld ppm, DSP %+ld ppm, corrected %+ld ppm; DSP %s "
-              "level %u consumed %u, audio out %d, %lu buffers with it",
+              "level %u consumed %u, audio out %d, %lu buffers with it; WAVE %d Hz, SH4: decoding %lu.%lu %% of "
+              "the time (longest %lu us a unit), resampling %lu.%lu %% (longest %lu us a pack)",
          (unsigned long)(span / 1000u), d->lvl_n_p ? frames_ms(d->lvl_sum_p / d->lvl_n_p) : 0ul,
          d->lvl_n_p ? frames_ms(d->lvl_min_p) : 0ul, frames_ms(d->lvl_max_p), frames_ms(d->target),
          (long)frames_ms((uint64_t)(d->ema > 0 ? d->ema >> 8 : 0)), (unsigned long)d->pushed_p,
          (unsigned long)d->written_p, (unsigned long)(d->blocked_max_p / 1000u), d->ceil_waits_p, d->under_p,
          frames_ms(d->silence_p), d->drops_p, d->inserts_p, d->trims_p,
          (unsigned long)((now - d->base_t) / 1000000u),
-         d->last_media_us > d->base_push_t ? ppm_of(d->pushed - d->base_pushed, d->last_media_us - d->base_push_t) : 0,
-         d->ret_t > d->base_ret_t ? ppm_of(d->ret_written - d->base_ret_written, d->ret_t - d->base_ret_t)
-                                  : ppm_of(d->written - d->base_written, now - d->base_t),
+         d->last_media_us > d->base_push_t ? ppm_of(d->pushed - d->base_pushed, d->last_media_us - d->base_push_t, DRA_RATE)
+                                          : 0,
+         d->ret_t > d->base_ret_t ? ppm_of(d->ret_written - d->base_ret_written, d->ret_t - d->base_ret_t, d->pcm_rate)
+                                  : ppm_of(d->written - d->base_written, now - d->base_t, d->pcm_rate),
          d->written > d->base_written && now - d->base_t >= 1000000u
-             ? (long)((adj - d->base_adj) * 1000000ll / (long long)(d->written - d->base_written))
+             ? (long)((adj - d->base_adj) * 1000000ll / (long long)((d->written - d->base_written) * DRA_RATE /
+                                                                    (unsigned)d->pcm_rate))
              : 0,
          q == DRA300_OK ? "time info" : q == 1 ? "not asked" : dra300_pcm_strerror(q),
-         (unsigned)st->dsp_level, (unsigned)st->dsp_consumed, st->audio_out, (unsigned long)st->buffers_with_dsp);
+         (unsigned)st->dsp_level, (unsigned)st->dsp_consumed, st->audio_out, (unsigned long)st->buffers_with_dsp,
+         d->pcm_rate, dec / 10u, dec % 10u, (unsigned long)(d->dec_max_p / 1000u), fill / 10u, fill % 10u,
+         (unsigned long)(d->fill_max_p / 1000u));
+    d->dec_ns_p = d->dec_max_p = d->fill_ns_p = d->fill_max_p = 0;
     d->stat_at = now;
     d->under_p = d->drops_p = d->inserts_p = d->trims_p = d->ceil_waits_p = 0;
     d->pushed_p = d->written_p = d->silence_p = 0;
@@ -735,6 +904,16 @@ static void open_failed(struct dra_out *d, uint64_t now, uint64_t *retry_at, con
     LOGE(TAG, "[audio-dra300.%s] decoder 3 %s (%lu in a row, %lu in all): no CarPlay sound; tried again in %lu ms%s",
          code, what, d->fails_row, d->open_fails, (unsigned long)delay,
          d->fails_row >= OPEN_FAILS ? " (with the next packet); there is no other sound path, the picture goes on" : "");
+    /* (a channel that is locked, rc=29, says nothing about the rate) */
+    if (!d->units && d->pcm_rate == DRA_RATE44 && d->open_gen == d->codec_gen && !d->busy_fails_row &&
+        ++d->fails44 >= FAILS_44K1) {
+        d->no44 = 1;
+        pcm_rate_set(d, DRA_RATE);
+        *retry_at = now;
+        d->want_open = 1;
+        LOGE(TAG, "[audio-dra300.no_44k1] decoder 3 does not take WAVE 44100 Hz (%d times in a row): 48000 Hz from now "
+                  "on", d->fails44);
+    }
 }
 
 /* ---------------- access units to the DSP's decoder (d->lock held) ---------------- */
@@ -879,7 +1058,7 @@ static void *writer_main(void *arg)
         long r;
         have_now = 0;
         if (d->h && d->open_gen != d->codec_gen) {
-            session_close(d, 0, d->units ? "the media is AAC units now" : "the media is PCM now");
+            session_close(d, 0, d->units ? "the media is AAC units now" : "the media is PCM now, or at another rate");
             pend = 0;
             d->want_open = 1;
             continue;
@@ -896,12 +1075,12 @@ static void *writer_main(void *arg)
                 continue;
             }
             units = d->units;
-            rate = units ? d->aac->rate : DRA_RATE;
+            rate = units ? d->aac->rate : d->pcm_rate;
             d->open_gen = d->codec_gen;
             pthread_mutex_unlock(&d->lock);
             pthread_mutex_lock(&g_dra_open_lock);
             handles(1);
-            h = units ? d->be->open_aac(&d->cfg, rate) : d->be->open(&d->cfg);
+            h = units ? d->be->open_aac(&d->cfg, rate) : d->be->open(&d->cfg, rate);
             if (!h) {
                 handles(-1);
                 if (d->be == &k_dra300_be)
@@ -957,8 +1136,8 @@ static void *writer_main(void *arg)
                      (unsigned long)(DRA_AAC_AHEAD_UNITS * d->aac->unit_us / 1000u));
                 continue;
             }
-            LOGI(TAG, "decoder 3 open %lu (%s, pull mode): %lu ms queued, target %lu ms", d->opens, d->be->name,
-                 frames_ms(d->f_w - d->f_r), frames_ms(d->target));
+            LOGI(TAG, "decoder 3 open %lu (%s, pull mode): WAVE %d Hz; %lu ms queued, target %lu ms", d->opens,
+                 d->be->name, rate, frames_ms(d->f_w - d->f_r), frames_ms(d->target));
             continue;
         }
         if (d->flush_req) {
@@ -1062,6 +1241,7 @@ static void *writer_main(void *arg)
             d->written += (uint64_t)r;
             d->written_p += (uint64_t)r;
             d->pcm_written_sess += (uint64_t)r;
+            d->written_us += (uint64_t)r * 1000000u / (unsigned)d->pcm_rate;
             d->tok -= (int64_t)r * 1000000;
             /* Confirm the DSP decoder task is actually returning buffers (> 2 pull buffers sent)
              * before clearing fails_row after a failure. */
@@ -1118,6 +1298,7 @@ static void *writer_main(void *arg)
                     d->query_misses = 0;
             }
             stat_line(d, g_dra_now(), &st, q);
+            d->fails44 = 0;            /* it plays */
         }
     }
     /* stop: the rest of the pending pack and at most STOP_PLAY_MS more of the FIFO (as it is: no
@@ -1150,6 +1331,15 @@ static void *writer_main(void *arg)
             if (!pend) {
                 uint32_t i, n = left < DRA_PACK_FRAMES ? left : DRA_PACK_FRAMES;
                 memset(buf, 0, sizeof(buf));
+                pend = n;
+                if (d->pcm_rate == DRA_RATE44) {   /* resampled, or it would sound too low */
+                    if (d->f_w - d->f_r < pack_need(d))
+                        break;
+                    media_resample(d, buf);
+                    pend = DRA_PACK_FRAMES;
+                    left -= left < RS44_IN ? left : RS44_IN;
+                    n = 0;
+                }
                 for (i = 0; i < n; i++) {
                     const int16_t *f = d->fifo + 2 * ((d->f_r + i) & (FIFO_FRAMES - 1));
                     buf[2 * i] = f[0];
@@ -1157,7 +1347,6 @@ static void *writer_main(void *arg)
                 }
                 fifo_drop(d, n);
                 left -= n;
-                pend = n;
                 off = 0;
             }
             pthread_mutex_unlock(&d->lock);
@@ -1168,6 +1357,7 @@ static void *writer_main(void *arg)
             off += (size_t)r;
             pend -= (size_t)r;
             d->written += (uint64_t)r;
+            d->written_us += (uint64_t)r * 1000000u / (unsigned)d->pcm_rate;
         }
         session_close(d, CLOSE_PLAY_OUT_MS, "stop");
     } else if (d->h) {
@@ -1212,6 +1402,9 @@ struct dra_out *dra_out_start(const struct dra_out_cfg *cfg)
         return NULL;
     }
     d->rs = rs_table();
+    d->rs44 = rs44_table();
+    if (!d->rs44)
+        LOGE(TAG, "[audio-dra300.no_44k1] no memory for the 44.1 kHz resampler: WAVE 48000 Hz");
     d->cfg = *cfg;
     d->be = g_dra_be;
     d->target = ms_frames(cfg->target_ms);
@@ -1219,6 +1412,7 @@ struct dra_out *dra_out_start(const struct dra_out_cfg *cfg)
     d->band = ms_frames(BAND_MS);
     /* dra300_pcm: a pull buffer goes at pull_packs packs */
     d->burst = (uint32_t)cfg->pull_packs * DRA_PACK_FRAMES;
+    pcm_rate_set(d, d->rs44 ? DRA_RATE44 : DRA_RATE);
     {
         uint32_t cb = PULL_CEIL_BURST_MUL * d->burst + DRA_PACK_FRAMES;
         if (cb < CEIL_BURST)
@@ -1229,6 +1423,7 @@ struct dra_out *dra_out_start(const struct dra_out_cfg *cfg)
     if (!d->aac) {
         LOGE(TAG, "[audio-dra300.no_memory] AAC unit queue: no DRA300 audio");
         free(d->rs);
+        free(d->rs44);
         free(d->fifo);
         free(d);
         set_state(CPL_AUDIO_DRA300_FAILED);
@@ -1249,18 +1444,20 @@ struct dra_out *dra_out_start(const struct dra_out_cfg *cfg)
         pthread_cond_destroy(&d->cond);
         pthread_mutex_destroy(&d->lock);
         free(d->rs);
+        free(d->rs44);
         dra_aac_free(d->aac);
         free(d->fifo);
         free(d);
         set_state(CPL_AUDIO_DRA300_FAILED);
         return NULL;
     }
-    LOGI(TAG, "DRA300 path: decoder 3, WAVE 48000 Hz 2 ch 16 bit, pull mode (%lu ms to the DSP at once, up to twice that "
+    LOGI(TAG, "DRA300 path: decoder 3, WAVE %d Hz (music; others %d) 2 ch 16 bit, pull mode (%lu ms to the DSP at once, up "
+              "to twice that "
               "with it); FIFO target "
               "%d ms (cut above +%lu ms), resampled to the DSP's clock%s, ceiling %d frames/s + %lu ms, idle "
               "stop %d ms",
-         frames_ms(d->burst), cfg->target_ms, frames_ms(d->burst + d->over),
-         d->rs ? "" : " (NOT: no memory for the table)", CEIL_RATE,
+         d->pcm_rate, DRA_RATE, frames_ms(d->fburst), cfg->target_ms, frames_ms(d->fburst + d->over),
+         d->rs ? "" : " (NOT: no memory for the table)", d->rs44 ? CEIL_RATE44 : CEIL_RATE,
          frames_ms((uint64_t)(d->ceil_burst / 1000000)), cfg->idle_stop_ms);
     return d;
 }
@@ -1278,7 +1475,7 @@ void dra_out_stop(struct dra_out *d)
               "%llu ms to the DSP, %lu underruns (%llu ms of silence), drift -%lu/+%lu frames, %lu trims (%llu ms), "
               "%lu overflows, %lu restarts",
          d->opens, d->open_fails, d->reopen_broken, d->closes_idle, (unsigned long long)frames_ms(d->pushed),
-         (unsigned long long)frames_ms(d->written), d->underruns, (unsigned long long)frames_ms(d->silence_frames),
+         (unsigned long long)(d->written_us / 1000u), d->underruns, (unsigned long long)frames_ms(d->silence_frames),
          d->drops, d->inserts, d->trims, (unsigned long long)frames_ms(d->trim_frames), d->overflows, d->restarts);
     if (d->aac->units)
         LOGI(TAG, "AAC-LC on the DSP: %lu units from the phone (%lu lost, %lu not for the DSP), %llu bytes sent, %lu "
@@ -1291,6 +1488,7 @@ void dra_out_stop(struct dra_out *d)
     pthread_cond_destroy(&d->cond);
     pthread_mutex_destroy(&d->lock);
     free(d->rs);
+    free(d->rs44);
     dra_aac_free(d->aac);
     free(d->fifo);
     free(d);
@@ -1314,7 +1512,7 @@ int dra_out_probe(const struct dra_out_cfg *cfg)
         return 0;
     }
     LOGI(TAG, "probe: opening decoder 3 (pull mode) to see whether it works");
-    h = g_dra_be->open(cfg);
+    h = g_dra_be->open(cfg, DRA_RATE);
     if (!h) {
         handles(-1);
         set_state(CPL_AUDIO_DRA300_FAILED);

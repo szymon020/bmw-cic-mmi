@@ -1,4 +1,4 @@
-/* CarPlay's AAC-LC media as access units for the DRA300's own decoder (audio_dra300.c): the
+/* Stereo AAC-LC that is not decoded on the SH4 (audio_dsp.c), as access units for the DRA300's own decoder: the
  * queue between the phone and decoder 3, and what to send next. No thread, no lock, no DSP call here: audio_dra300.c
  * calls it under its lock and sends what it returns through dra300_pcm (cfg.aac).
  *

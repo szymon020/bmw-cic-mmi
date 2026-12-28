@@ -1,16 +1,17 @@
 /* CarPlay audio -> the DRA300's decoder 3 (implements audio.h): the only path for CarPlay's sound.
  *
  * The stream rules live here; audio_dra300.c is the jitter buffer and writer that feeds decoder 3
- * (WAVE 48 kHz / 16 bit / 2 ch):
+ * (WAVE 16 bit / 2 ch, 44.1 kHz for media and 48 kHz for the rest):
  *   - streams that play: LPCM 8..96 kHz mono or stereo, AAC-LC and AAC-ELD 44.1 / 48 kHz mono or stereo
- *     (decoded here, aac_dec.h, but for stereo AAC-LC: below). 48 kHz goes straight in, other rates
+ *     (who decodes: below). 48 kHz goes straight in, other rates
  *     are resampled to 48 kHz stereo; mono is doubled to stereo. Over the cable the phone sends its media as LPCM 48 kHz
  *     stereo big-endian S16 on stream 100 (audio.h), over Wi-Fi as AAC-LC on 102. AAC-ELD is the
  *     sound of AirPlay screen mirroring (CarPlay is never offered it). Everything else
  *     (Opus, > 2 ch) is dropped with one log line when it opens: decoder 3 takes WAVE only
  *     (dra300_pcm's guard);
- *   - AAC-LC stereo at 44.1 / 48 kHz is decoded by decoder 3 itself: the stream's units go to it as they are
- *     (dra_out_push_aac), and no decoder is made here; mono AAC-LC and AAC-ELD are decoded here (aac_dec.h);
+ *   - AAC-LC and AAC-ELD are decoded here (aac_dec.h), but for stereo AAC-LC at 44.1 / 48 kHz that is no media, or when
+ *     there is no memory for a decoder: decoder 3 decodes that itself, the units go to it as they are
+ *     (dra_out_push_aac);
  *   - one stream at a time owns the output. A stream that sends a packet takes it if nobody owns
  *     it, if the owner has sent nothing for OWNER_IDLE_US, or if it ranks higher: main audio 100
  *     (calls, Siri) over alt audio 101 (prompts) over media (102, 103, and 100/101 with audioType
@@ -26,6 +27,7 @@
 #include <string.h>
 
 #include "aac_dec.h"
+#include "net/cp_cycles.h"
 #include "cp_log.h"
 #include "dsp_hooks.h"
 #include "dsp_ring.h"
@@ -35,7 +37,7 @@
 
 #define TAG "audio-dsp"
 
-#define OUT_RATE DRA_RATE        /* what decoder 3 is started with: WAVE 48 kHz stereo */
+#define OUT_RATE DRA_RATE        /* what goes into the FIFO: 48 kHz stereo */
 #define OUT_CHANNELS 2
 #define PCM_RATE_MIN 8000
 #define PCM_RATE_MAX 96000
@@ -161,7 +163,7 @@ struct audio_stream *audio_stream_open(struct audio *a, const char *label, enum 
 {
     struct audio_stream *s;
     const char *name = (unsigned)codec < sizeof(codec_names) / sizeof(codec_names[0]) ? codec_names[codec] : "?";
-    int rs_failed = 0;
+    int rs_failed = 0, dsp;           /* dsp: the DSP can decode it */
     if (!a)
         return NULL;
     s = calloc(1, sizeof(*s));
@@ -173,9 +175,10 @@ struct audio_stream *audio_stream_open(struct audio *a, const char *label, enum 
     s->codec = name;
     s->rate = sample_rate;
     s->channels = channels;
+    dsp = codec == AUDIO_AAC_LC && channels == 2 && dra_out_takes_aac(a->dra, sample_rate);
     if (codec == AUDIO_LPCM) {
         s->plays = (channels == 1 || channels == 2) && sample_rate >= PCM_RATE_MIN && sample_rate <= PCM_RATE_MAX;
-    } else if (codec == AUDIO_AAC_LC && channels == 2 && dra_out_takes_aac(a->dra, sample_rate)) {
+    } else if (dsp && s->rank != 1) {
         s->plays = s->on_dsp = 1;
     } else if (codec == AUDIO_AAC_LC || codec == AUDIO_AAC_ELD) {
         s->aac = aac_dec_open(codec == AUDIO_AAC_LC ? AAC_DEC_LC : AAC_DEC_ELD, sample_rate, channels);
@@ -183,8 +186,14 @@ struct audio_stream *audio_stream_open(struct audio *a, const char *label, enum 
     }
     if (s->plays && !s->on_dsp && sample_rate != OUT_RATE && stream_alloc_resampler(s) != 0) {
         stream_free_resampler(s);
+        aac_dec_close(s->aac);
+        s->aac = NULL;
         s->plays = 0;
         rs_failed = 1;
+    }
+    if (dsp && !s->plays) {
+        s->plays = s->on_dsp = 1;
+        LOGE(TAG, "[audio-dsp.no_decoder] %s: no memory to decode it on the SH4: the DSP decodes it", s->label);
     }
     if (s->on_dsp)
         LOGI(TAG, "%s: %s %d Hz %d ch -> DRA300 as it is, decoded there (rank %d)", s->label, name,
@@ -285,7 +294,7 @@ static size_t put_native(struct audio_stream *s, const int16_t *pcm, size_t fram
 static size_t put_aac(struct audio_stream *s, const uint8_t *au, size_t len, int16_t first[2])
 {
     const int16_t *pcm;
-    const uint64_t t0 = CP_LOG_ON(CP_LOG_INFO) ? dsp_now_us() : 0;
+    const uint64_t t0 = CP_LOG_ON(CP_LOG_INFO) ? cp_cycles_ns() : 0;
     size_t out;
     int n = au ? aac_dec_run(s->aac, au, len, &pcm) : aac_dec_conceal(s->aac, &pcm);
     if (n < 0) {
@@ -298,7 +307,8 @@ static size_t put_aac(struct audio_stream *s, const uint8_t *au, size_t len, int
     }
     out = n > 0 ? put_native(s, pcm, (size_t)n, first) : 0;
     if (t0) {
-        const uint64_t us = dsp_now_us() - t0;
+        const uint64_t ns = cp_cycles_diff(cp_cycles_ns(), t0), us = ns / 1000u;
+        dra_out_decoded(s->audio->dra, ns);
         s->dec_us += us;
         if (us > s->dec_max_us)
             s->dec_max_us = us;
@@ -326,6 +336,7 @@ static int take_output(struct audio_stream *s, uint64_t now)
     a->owner = s;
     a->switches++;
     aac_dec_reset(s->aac);               /* units skipped meanwhile: no overlap with the last one decoded */
+    dra_out_pcm_rate(a->dra, s->rank == 1 ? DRA_RATE44 : DRA_RATE);
     dra_out_restart(a->dra, s->label);   /* the old owner's rest is dropped */
     return 1;
 }

@@ -326,7 +326,7 @@ static void status(const char *s)
 /* Which codecs /info offers besides LPCM. Over USB none, so wired audio stays uncompressed LPCM and avoids
  * software decoding on the SH4 (offering buffered stream 103 causes iOS apps such as Safari to select AAC).
  * Over Wi-Fi the phone sends no LPCM (with only LPCM offered it sets up no audio at all), so media is offered
- * as AAC-LC on stream 102, decoded by the DRA300 (audio_dsp.c). Buffered
+ * as AAC-LC on stream 102, decoded on the SH4 (audio_dsp.c). Buffered
  * stream 103 is left disabled (untested on hardware; stream 102 is sufficient). Siri, calls, prompts and the
  * microphone are offered as Opus over Wi-Fi (voice_qnx.c). */
 static void offer_codecs(struct airplay_config *ac, int wireless)

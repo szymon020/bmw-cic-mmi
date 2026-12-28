@@ -2,7 +2,7 @@
  *
  * audio_dsp.c keeps the stream rules (which stream owns the output, LPCM conversion to 48 kHz
  * stereo) and hands the owner's frames to a dra_out. A dra_out is a jitter buffer and one writer thread on dra300_pcm (decoder 3,
- * WAVE 48 kHz / 16 bit / 2 ch; its codec guard is the only way to the DSP):
+ * WAVE 16 bit / 2 ch, 44.1 kHz for music and 48 kHz for the rest; its codec guard is the only way to the DSP):
  *   - the phone's packets go into a FIFO (any thread, never blocks);
  *   - the writer cuts the FIFO into 504-frame pseudo packs (32 + 2016 bytes each) and sends pull_packs of
  *     them per 32 KB pull buffer (CPL_DRA300_PACKS), paced by the DSP's buffer returns and
@@ -11,6 +11,7 @@
  *   - drift: the FIFO level (smoothed at the phone's packets) is held at the target by resampling the
  *     media to the DSP's clock, at most 2000 ppm; a backlog after a gap or a closed session is cut
  *     back at once;
+ *   - music goes to 44.1 kHz in the same resampling step. If decoder 3 does not take 44.1 kHz it gets 48 kHz;
  *   - underrun: silence is written, the decoder keeps running, and
  *     the media restarts when the FIFO holds the target again;
  *   - prompts are not mixed here: they play on FABNavi under connection 0x58 and the CIC mixes them
@@ -28,7 +29,8 @@
 
 #include "dra300_pcm.h"
 
-#define DRA_RATE 48000
+#define DRA_RATE 48000               /* the FIFO's, and the WAVE session's for all but music */
+#define DRA_RATE44 44100             /* the WAVE session's for music */
 #define DRA_PACK_FRAMES 504          /* (0x800 - 32) / 4: one pack fills one push buffer */
 #define DRA_PULL_PACKS_MAX 16        /* 16 packs of 2048 bytes fill a 32 KB pull buffer */
 
@@ -49,7 +51,7 @@ int dra_out_state(void);
 /* The decoder backend: dra300_pcm, or the host test's fake. */
 struct dra_backend {
     const char *name;
-    void *(*open)(const struct dra_out_cfg *cfg);                 /* NULL: failed (logged) */
+    void *(*open)(const struct dra_out_cfg *cfg, int rate);       /* NULL: failed (logged) */
     long (*write)(void *h, const int16_t *pcm, size_t frames, int timeout_ms);
     int (*flush)(void *h);
     int (*query)(void *h, int wait_ms, struct dra300_pcm_stats *st);
@@ -75,6 +77,11 @@ int dra_out_takes_aac(const struct dra_out *d, int rate);
 void dra_out_push_aac(struct dra_out *d, int rate, const uint8_t *au, size_t len);
 /* A new owner, or the owner flushed: what is queued is dropped, the media primes again. */
 void dra_out_restart(struct dra_out *d, const char *why);
+/* The WAVE session's rate for a new owner's frames, before its dra_out_restart: DRA_RATE44 (music) or DRA_RATE. Another
+ * one than now has decoder 3 opened again. */
+void dra_out_pcm_rate(struct dra_out *d, int rate);
+/* Time spent decoding a unit on the SH4, for the STAT line. */
+void dra_out_decoded(struct dra_out *d, uint64_t ns);
 
 /* Session start (CPPlugin, before auxsrc and cicaalive): opens decoder 3 and closes it again, nothing
  * played. 0 = it opened and started (WAVE 48 kHz), < 0 = it did not (the reason is logged; the state is

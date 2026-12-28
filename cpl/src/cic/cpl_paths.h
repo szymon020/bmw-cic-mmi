@@ -189,7 +189,7 @@
  * Decoder 3 runs in pull mode. CPL_DRA300_MS is the jitter buffer target,
  * CPL_DRA300_PACKS the packs per pull buffer (7 is what mmipc_writer sends, 16
  * fills the 32 KB buffer, audio_dra300.h pull_packs). With 16 packs and a 300 ms
- * target the DSP holds 168..336 ms, so a ~0.3 s stall of the SH4 (e.g. flash
+ * target the DSP holds 168..336 ms (music at 44.1 kHz: 183..366), so a ~0.3 s stall of the SH4 (e.g. flash
  * reclaim) does not run it dry while keeping burst headroom. The Wi-Fi hold's
  * lead stays latencyMs - CPL_HOLD_OUT_MS so the hold covers Wi-Fi jitter. */
 #define CPL_DRA300_MS 300
