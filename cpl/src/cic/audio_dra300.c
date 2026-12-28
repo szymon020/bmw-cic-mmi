@@ -107,6 +107,7 @@ static pthread_mutex_t g_dra_glock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_dra_open_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_dra_state = CPL_AUDIO_OFF;
 static int g_dra_handles;
+static int g_dra_no44;               /* the last probe: decoder 3 takes 48 kHz but not 44.1 */
 
 int dra_out_state(void)
 {
@@ -1412,7 +1413,10 @@ struct dra_out *dra_out_start(const struct dra_out_cfg *cfg)
     d->band = ms_frames(BAND_MS);
     /* dra300_pcm: a pull buffer goes at pull_packs packs */
     d->burst = (uint32_t)cfg->pull_packs * DRA_PACK_FRAMES;
-    pcm_rate_set(d, d->rs44 ? DRA_RATE44 : DRA_RATE);
+    pthread_mutex_lock(&g_dra_glock);
+    d->no44 = g_dra_no44;
+    pthread_mutex_unlock(&g_dra_glock);
+    pcm_rate_set(d, d->rs44 && !d->no44 ? DRA_RATE44 : DRA_RATE);
     {
         uint32_t cb = PULL_CEIL_BURST_MUL * d->burst + DRA_PACK_FRAMES;
         if (cb < CEIL_BURST)
@@ -1457,7 +1461,7 @@ struct dra_out *dra_out_start(const struct dra_out_cfg *cfg)
               "%d ms (cut above +%lu ms), resampled to the DSP's clock%s, ceiling %d frames/s + %lu ms, idle "
               "stop %d ms",
          d->pcm_rate, DRA_RATE, frames_ms(d->fburst), cfg->target_ms, frames_ms(d->fburst + d->over),
-         d->rs ? "" : " (NOT: no memory for the table)", d->rs44 ? CEIL_RATE44 : CEIL_RATE,
+         d->rs ? "" : " (NOT: no memory for the table)", d->pcm_rate == DRA_RATE44 ? CEIL_RATE44 : CEIL_RATE,
          frames_ms((uint64_t)(d->ceil_burst / 1000000)), cfg->idle_stop_ms);
     return d;
 }
@@ -1494,10 +1498,17 @@ void dra_out_stop(struct dra_out *d)
     free(d);
 }
 
+static int probe_open(const struct dra_out_cfg *cfg, int rate)
+{
+    void *h = g_dra_be->open(cfg, rate);
+    if (h)
+        g_dra_be->close(h, 0);
+    return h != NULL;
+}
+
 int dra_out_probe(const struct dra_out_cfg *cfg)
 {
-    void *h;
-    int busy;
+    int busy, ok44, ok;
     if (!cfg)
         return -1;
     pthread_mutex_lock(&g_dra_open_lock);
@@ -1512,19 +1523,26 @@ int dra_out_probe(const struct dra_out_cfg *cfg)
         return 0;
     }
     LOGI(TAG, "probe: opening decoder 3 (pull mode) to see whether it works");
-    h = g_dra_be->open(cfg, DRA_RATE);
-    if (!h) {
-        handles(-1);
+    ok44 = probe_open(cfg, DRA_RATE44);
+    ok = ok44 || probe_open(cfg, DRA_RATE);
+    if (ok && !ok44)
+        ok44 = probe_open(cfg, DRA_RATE44);   /* once more: it may only have been busy the first time */
+    pthread_mutex_lock(&g_dra_glock);
+    g_dra_no44 = ok && !ok44;                 /* nothing opened: not known, the music tries 44.1 kHz first */
+    pthread_mutex_unlock(&g_dra_glock);
+    handles(-1);
+    if (!ok) {
         set_state(CPL_AUDIO_DRA300_FAILED);
         pthread_mutex_unlock(&g_dra_open_lock);
         LOGE(TAG, "[audio-dra300.probe_failed] decoder 3 did not open or start (dra300 lines above): no CarPlay sound "
                   "until it opens (tried again with the media; there is no other sound path, the picture goes on)");
         return -1;
     }
-    g_dra_be->close(h, 0);
-    handles(-1);
     set_state(CPL_AUDIO_DRA300);
     pthread_mutex_unlock(&g_dra_open_lock);
-    LOGI(TAG, "probe: decoder 3 opened, started (WAVE 48 kHz) and closed again: it works");
+    if (!ok44)
+        LOGE(TAG, "[audio-dra300.no_44k1] probe: decoder 3 does not take WAVE 44100 Hz (2 tries) but 48000 Hz: music "
+                  "goes out at 48000 Hz until the next probe");
+    LOGI(TAG, "probe: decoder 3 opened, started (WAVE %d Hz) and closed again: it works", ok44 ? DRA_RATE44 : DRA_RATE);
     return 0;
 }

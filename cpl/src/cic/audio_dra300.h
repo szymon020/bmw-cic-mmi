@@ -84,8 +84,9 @@ void dra_out_pcm_rate(struct dra_out *d, int rate);
 void dra_out_decoded(struct dra_out *d, uint64_t ns);
 
 /* Session start (CPPlugin, before auxsrc and cicaalive): opens decoder 3 and closes it again, nothing
- * played. 0 = it opened and started (WAVE 48 kHz), < 0 = it did not (the reason is logged; the state is
- * FAILED until an open works). */
+ * played. 0 = it opened and started (WAVE 44.1 kHz, or 48 kHz if it does not take that: then a dra_out started
+ * later sends music at 48 kHz too, until the next probe), < 0 = it did neither (the reason is logged; the state
+ * is FAILED until an open works). */
 int dra_out_probe(const struct dra_out_cfg *cfg);
 
 #endif
