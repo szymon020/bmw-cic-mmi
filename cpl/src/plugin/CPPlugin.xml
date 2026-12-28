@@ -61,7 +61,19 @@
       <raDataModel id="555" />
       <raDataModel id="533" />
       <raDataModel id="534" />
-      <raDataModel id="535" modelType="Info" />
+      <raDataModel id="770" />
+      <raDataModel id="771" />
+      <raDataModel id="772" />
+      <raDataModel id="773" />
+      <raDataModel id="774" />
+      <raDataModel id="775" />
+      <raDataModel id="776" />
+      <raDataModel id="777" />
+      <raDataModel id="778" />
+      <raDataModel id="779" />
+      <raDataModel id="780" />
+      <raDataModel id="781" />
+      <raDataModel id="782" />
       <raBoolModel id="560" value="FALSE" />
       <raBoolModel id="561" value="FALSE" />
       <raBoolModel id="562" value="FALSE" />
@@ -99,7 +111,19 @@
       </hmiState>
       <hmiState id="90" text="Credits" textModel="534">
         <components>
-          <label id="91" text="" model="535" />
+          <label id="790" text="" model="770" />
+          <label id="791" text="" model="771" />
+          <label id="792" text="" model="772" />
+          <label id="793" text="" model="773" />
+          <label id="794" text="" model="774" />
+          <label id="795" text="" model="775" />
+          <label id="796" text="" model="776" />
+          <label id="797" text="" model="777" />
+          <label id="798" text="" model="778" />
+          <label id="799" text="" model="779" />
+          <label id="800" text="" model="780" />
+          <label id="801" text="" model="781" />
+          <label id="802" text="" model="782" />
         </components>
       </hmiState>
       <hmiState id="600" text="Settings" textModel="550">

@@ -137,7 +137,7 @@ enum {
     ACTION_SET_FIRST = 520, ACTION_SET_ROWS = 3,   /* 520..522: Settings and its rows (cicplay_hmi_settings 0..2) */
     ACTION_SET_MORE = 525, ACTION_SET_COUNT = 5,   /* 525 Dark mode, 526 CIC messages: cicplay_hmi_settings 3, 4 */
     ACTION_CREDITS = 530, MODEL_CREDITS = 533, MODEL_CREDITS_TITLE = 534,   /* the Credits button, its page's title */
-    EVENT_CREDITS = 532, MODEL_CREDITS_TEXT = 535,   /* libcicplay's; the text is an Info label */
+    EVENT_CREDITS = 532, MODEL_CREDITS_ROW = 770,   /* libcicplay's: the page, its rows (770..782) */
     PAGE_MAIN = 20, PAGE_MAIN_FIRST = 21,
     CP_SCREEN = 410, CP_KEYS = 411,
     CP_EVENT_VISIBLE = 11, CP_PARAM_VISIBLE = 23,

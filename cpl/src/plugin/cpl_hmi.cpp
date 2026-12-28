@@ -154,7 +154,7 @@ enum {
     MODEL_ADD_TEXT = 661 /* an Info label: wraps */, MODEL_ADD_NEXT = 662,
     EVENT_OPEN_CP = 402, EVENT_MAIN = 406, EVENT_PHONES = 634, EVENT_PHONE = 635, EVENT_PHONE_DEL = 642,
     EVENT_PAIR = 658, EVENT_ADD = 664,
-    MODEL_CREDITS_TEXT = 535 /* an Info label: wraps */, EVENT_CREDITS = 532
+    MODEL_CREDITS_ROW = 770 /* 770..782 */, EVENT_CREDITS = 532
 };
 #else
 extern "C" void cicplay_night(int);   /* the test's, in place of libcicplay's */
@@ -6450,9 +6450,9 @@ static void pair_answer(void* app, int yes) {
     if (ok && yes) host_trigger(app, EVENT_MAIN);
     else add_open(app, ADD_AGAIN);
 }
-/* ---- "Credits" page (CPPlugin.xml 530..535, page 90): the names of cpl_credits.h, one wrapping text. ---- */
+/* ---- "Credits" page (CPPlugin.xml 530..534, page 90, 770..782): the names of cpl_credits.h, a label a row. ---- */
 static void credits_open(void* app) {
-    ui(app, MODEL_CREDITS_TEXT, kCplCreditNames);
+    for (int i = 0; i < CPL_CREDITS_ROWS; ++i) ui(app, MODEL_CREDITS_ROW + i, kCplCreditRows[i]);
     host_trigger(app, EVENT_CREDITS);
 }
 static void hmi_on_phones(void* app, int what) {
