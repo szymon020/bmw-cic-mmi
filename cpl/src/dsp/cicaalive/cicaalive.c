@@ -239,10 +239,12 @@ static const char *g_logpath;
 #define LOG_MAX_BYTES (4L * 1024 * 1024)
 static void log_turn(void)
 {
-    char old[128]; int f;
+    char old[128]; int f; struct stat a, b;
     if (lseek(fileno(g_log), 0, SEEK_END) <= LOG_MAX_BYTES || strlen(g_logpath) + 5 > sizeof old) return;
     strcpy(old, g_logpath); strcat(old, ".old");
-    if (rename(g_logpath, old) && !access(g_logpath, F_OK)) return;   /* stays as it is (gone: the stick took it away) */
+    /* path gone (the stick took it away) or another file (another cicaalive turned it): only follow it */
+    if (!fstat(fileno(g_log), &a) && !stat(g_logpath, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino
+        && rename(g_logpath, old)) return;   /* stays as it is */
     f = open(g_logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (f < 0) return;
     dup2(f, fileno(g_log)); close(f);

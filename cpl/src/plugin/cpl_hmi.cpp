@@ -212,12 +212,26 @@ static const char* snap(const char* src, char* buf, unsigned int cap) {
 
 /* ---------------- logging: only while logs.on exists ---------------- */
 #include "log_turn.h"
+extern "C" int cp_atomic_exchange(volatile int*, int);
 static volatile int g_logs = 0;
+/* Any thread of HmiMain writes plugin.log, so one at a time turns it, and only if the file there now is too long: another
+ * may have turned it since. Nobody waits: the others go on in the file as it is. */
+static volatile int g_log_turning = 0;
+static void plugin_log_turn() {
+    if (cp_atomic_exchange(&g_log_turning, 1)) return;
+    int f = open(CPL_LOGDIR "/plugin.log", O_WRONLY | O_APPEND);
+    if (f >= 0) {
+        long n = lseek(f, 0, 2 /* SEEK_END */);
+        close(f);
+        if (n > CPL_LOG_MAX) cpl_log_aside(CPL_LOGDIR "/plugin.log");
+    }
+    g_log_turning = 0;
+}
 static int clog(const char* s) {
     if (!g_logs) return 1;
     int f = open(CPL_LOGDIR "/plugin.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (f >= 0 && lseek(f, 0, 2 /* SEEK_END */) > CPL_LOG_MAX && cpl_log_aside(CPL_LOGDIR "/plugin.log")) {
-        close(f); f = open(CPL_LOGDIR "/plugin.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (f >= 0 && lseek(f, 0, 2 /* SEEK_END */) > CPL_LOG_MAX) {
+        close(f); plugin_log_turn(); f = open(CPL_LOGDIR "/plugin.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
     }
     if (f < 0) return 1;
     /* monotonic ms first so display steps can be lined up with cicaalive's log,

@@ -63,9 +63,7 @@ int write(int, const void*, unsigned int);
 int close(int);
 int read(int, void*, unsigned int);
 int fsync(int);
-long lseek(int, long, int);
 int unlink(const char*);
-int rename(const char*, const char*);
 int mkdir(const char*, int);
 int access(const char*, int);
 struct timespec { long tv_sec; long tv_nsec; };
@@ -180,13 +178,10 @@ static int sh_touch(const char* p, int sync) {
 }
 
 static volatile int sh_logs = 0;   /* its own flag in the host test too: libcicplay's g_logs is the page's view of it */
-#include "log_turn.h"
+/* libcicplay's clog, which writes the same file, keeps it below its size (plugin_log_turn). */
 static int sh_clog(const char* s) {
     if (!sh_logs) return 1;
     int f = open(CPL_LOGDIR "/plugin.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (f >= 0 && lseek(f, 0, 2 /* SEEK_END */) > CPL_LOG_MAX && cpl_log_aside(CPL_LOGDIR "/plugin.log")) {
-        close(f); f = open(CPL_LOGDIR "/plugin.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
-    }
     if (f < 0) return 1;
     char t[24]; unsigned k = sh_put_int(t, 0, (int)sh_mono_ms()); t[k++] = ' '; write(f, t, k);
     unsigned n = 0; while (s[n]) ++n;

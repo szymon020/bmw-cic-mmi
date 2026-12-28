@@ -25,11 +25,16 @@ static int cpl_log_aside(const char *path)
     return rename(path, old) == 0 || access(path, 0) != 0;
 }
 #ifdef CPL_LOG_TURN_FD
-/* For a file that stays open: fd goes on as the new file. 1 if it was turned. */
+#include <sys/stat.h>
+/* For a file that stays open: fd goes on as the new file. 1 if it was turned. If path is another file by now (another
+ * process turned it), that one stays, and fd only follows it. */
 static int cpl_log_turn(int fd, const char *path)
 {
+    struct stat a, b;
     int f;
-    if (lseek(fd, 0, SEEK_END) <= CPL_LOG_MAX || !cpl_log_aside(path))
+    if (lseek(fd, 0, SEEK_END) <= CPL_LOG_MAX)
+        return 0;
+    if (fstat(fd, &a) == 0 && stat(path, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino && !cpl_log_aside(path))
         return 0;
     f = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (f < 0)
