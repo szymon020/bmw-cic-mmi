@@ -12,7 +12,8 @@
  *   - AAC-LC stereo at 44.1 / 48 kHz is decoded by decoder 3 itself: the stream's units go to it as they are
  *     (dra_out_push_aac), and no decoder is made here; mono AAC-LC and AAC-ELD are decoded here (aac_dec.h), and so is
  *     stereo AAC-LC while a volume boost is set (it works on PCM): from the stream's start, or from the moment the boost
- *     is set; a stream that is decoded here stays so until it closes;
+ *     is set; a stream that is decoded here stays so until it closes. Without memory for the decoder the DSP decodes
+ *     it, not boosted;
  *   - one stream at a time owns the output. A stream that sends a packet takes it if nobody owns
  *     it, if the owner has sent nothing for OWNER_IDLE_US, or if it ranks higher: main audio 100
  *     (calls, Siri) over alt audio 101 (prompts) over media (102, 103, and 100/101 with audioType
@@ -72,6 +73,7 @@ struct audio_stream {
     uint64_t last_us, gap_log_us;
     unsigned long packets, written, skipped, bad, flushes, gaps, concealed;
     uint64_t dec_us, dec_max_us; /* AAC: decode, resample and FIFO write; only with the log on */
+    unsigned long dec_units;     /* the units in dec_us: not those the DSP decoded */
     unsigned long long frames;   /* 48 kHz stereo frames into the DRA300 FIFO */
 };
 
@@ -159,6 +161,26 @@ static int stream_alloc_resampler(struct audio_stream *s)
     return 0;
 }
 
+/* a->lock held, or s just opened. With a volume boost set the units of an AAC-LC stream for the DSP are decoded here from
+ * now on (a session the DSP has open for them is closed and opened again for PCM). Without memory for that the DSP
+ * decodes them, not boosted. */
+static void boost_decode_here(struct audio_stream *s)
+{
+    if (!s->on_dsp || s->dsp_only || !dra_out_boosting())
+        return;
+    s->aac = aac_dec_open(AAC_DEC_LC, s->rate, s->channels);
+    if (!s->aac || (s->rate != OUT_RATE && stream_alloc_resampler(s) != 0)) {
+        stream_free_resampler(s);
+        aac_dec_close(s->aac);
+        s->aac = NULL;
+        s->dsp_only = 1;
+        LOGE(TAG, "[audio-dsp.boost] %s: no decoder for the volume boost: the DSP decodes it, not boosted", s->label);
+        return;
+    }
+    s->on_dsp = 0;
+    LOGI(TAG, "%s: volume boost set: decoded on the SH4 from now on", s->label);
+}
+
 struct audio_stream *audio_stream_open(struct audio *a, const char *label, enum audio_codec codec,
                                        int sample_rate, int channels)
 {
@@ -178,14 +200,14 @@ struct audio_stream *audio_stream_open(struct audio *a, const char *label, enum 
     s->channels = channels;
     if (codec == AUDIO_LPCM) {
         s->plays = (channels == 1 || channels == 2) && sample_rate >= PCM_RATE_MIN && sample_rate <= PCM_RATE_MAX;
-    } else if (codec == AUDIO_AAC_LC && channels == 2 && !dra_out_boosting() &&
-               dra_out_takes_aac(a->dra, sample_rate)) {
+    } else if (codec == AUDIO_AAC_LC && channels == 2 && dra_out_takes_aac(a->dra, sample_rate)) {
         s->plays = s->on_dsp = 1;
+        boost_decode_here(s);
     } else if (codec == AUDIO_AAC_LC || codec == AUDIO_AAC_ELD) {
         s->aac = aac_dec_open(codec == AUDIO_AAC_LC ? AAC_DEC_LC : AAC_DEC_ELD, sample_rate, channels);
         s->plays = s->aac != NULL;
     }
-    if (s->plays && !s->on_dsp && sample_rate != OUT_RATE && stream_alloc_resampler(s) != 0) {
+    if (s->plays && !s->on_dsp && !s->rs[0] && sample_rate != OUT_RATE && stream_alloc_resampler(s) != 0) {
         stream_free_resampler(s);
         s->plays = 0;
         rs_failed = 1;
@@ -304,6 +326,7 @@ static size_t put_aac(struct audio_stream *s, const uint8_t *au, size_t len, int
     if (t0) {
         const uint64_t us = dsp_now_us() - t0;
         s->dec_us += us;
+        s->dec_units++;
         if (us > s->dec_max_us)
             s->dec_max_us = us;
     }
@@ -315,25 +338,6 @@ static size_t put_unit(struct audio_stream *s, const uint8_t *au, size_t len)
 {
     dra_out_push_aac(s->audio->dra, s->rate, au, len);
     return (size_t)(AAC_DEC_FRAMES * OUT_RATE / s->rate);
-}
-
-/* a->lock held. A volume boost was set while the DSP decodes s: its units are decoded here from now on (the DSP's session
- * is closed and opened again for PCM). Without memory for that the DSP goes on, not boosted. */
-static void boost_decode_here(struct audio_stream *s)
-{
-    if (!s->on_dsp || s->dsp_only || !dra_out_boosting())
-        return;
-    s->aac = aac_dec_open(AAC_DEC_LC, s->rate, s->channels);
-    if (!s->aac || (s->rate != OUT_RATE && stream_alloc_resampler(s) != 0)) {
-        stream_free_resampler(s);
-        aac_dec_close(s->aac);
-        s->aac = NULL;
-        s->dsp_only = 1;
-        LOGE(TAG, "[audio-dsp.boost] %s: no decoder for the volume boost: the DSP decodes on, not boosted", s->label);
-        return;
-    }
-    s->on_dsp = 0;
-    LOGI(TAG, "%s: volume boost set: decoded on the SH4 from now on", s->label);
 }
 
 /* a->lock held. s takes the output if the rules (top of the file) let it. 1: it has it. */
@@ -462,9 +466,9 @@ void audio_stream_close(struct audio_stream *s)
              s->flushes);
     else
         LOGI(TAG, "%s closed: %lu packets dropped (format)", s->label, s->packets);
-    if (s->aac && s->written)
+    if (s->dec_units)
         LOGI(TAG, "%s: %s decode avg %lu us, max %lu us a unit (of %d us), %lu lost units concealed", s->label,
-             s->codec, (unsigned long)(s->dec_us / (s->written + s->concealed)), (unsigned long)s->dec_max_us,
+             s->codec, (unsigned long)(s->dec_us / s->dec_units), (unsigned long)s->dec_max_us,
              aac_dec_frames(s->aac) * 1000000 / s->rate, s->concealed);
     stream_free_resampler(s);
     aac_dec_close(s->aac);
