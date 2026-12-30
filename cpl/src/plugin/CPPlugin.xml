@@ -50,6 +50,7 @@
       <raDataModel id="441" />
       <raDataModel id="442" />
       <raDataModel id="443" />
+      <raDataModel id="444" />
       <raListModel id="621" />
       <raDataModel id="628" />
       <raBoolModel id="629" value="FALSE" />
@@ -60,8 +61,6 @@
       <raDataModel id="553" />
       <raDataModel id="554" />
       <raDataModel id="555" />
-      <raDataModel id="533" />
-      <raDataModel id="534" />
       <raDataModel id="770" />
       <raDataModel id="771" />
       <raDataModel id="772" />
@@ -109,14 +108,14 @@
           <button id="22" action="387" text="Disconnect" model="441" />
           <button id="25" action="610" text="Phones" model="443" />
           <button id="28" action="520" text="Settings" model="442" />
-          <button id="29" action="530" text="Credits" model="533" />
+          <button id="29" action="530" text="Credits" model="444" />
           <label id="27" text="" model="386">
             <properties><property id="2" value="false" /></properties>
           </label>
           <label id="23" text="" model="382" />
         </components>
       </hmiState>
-      <hmiState id="90" text="Credits" textModel="534">
+      <hmiState id="90" text="Credits" textModel="444">
         <components>
           <label id="790" text="" model="770" />
           <label id="791" text="" model="771" />

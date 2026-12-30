@@ -7288,7 +7288,7 @@ static void pair_answer(void* app, int yes) {
     if (ok && yes) host_trigger(app, EVENT_MAIN);
     else add_open(app, ADD_AGAIN);
 }
-/* ---- "Credits" page (CPPlugin.xml 530..534, page 90, 770..782): the names of cpl_credits.h, a label a row. ---- */
+/* ---- "Credits" page (CPPlugin.xml 530..532, page 90, 770..782): the names of cpl_credits.h, a label a row. ---- */
 static void credits_open(void* app) {
     for (int i = 0; i < CPL_CREDITS_ROWS; ++i) ui(app, MODEL_CREDITS_ROW + i, kCplCreditRows[i]);
     host_trigger(app, EVENT_CREDITS);

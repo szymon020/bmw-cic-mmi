@@ -18,6 +18,7 @@
 #define CPL_MSG_BTN_DISCONNECT "Disconnect"
 #define CPL_MSG_BTN_SETTINGS "Settings"
 #define CPL_MSG_BTN_PHONES "Phones" /* also its page's title */
+#define CPL_MSG_BTN_CREDITS "Credits" /* also its page's title */
 
 /* ---- Connect ---- */
 #define CPL_MSG_UNSUPPORTED_VERSION "Unsupported Version" /* no profile */
