@@ -810,6 +810,7 @@ struct voice_stream {
     struct voice_stream *next;
     char label[40];
     int telephony;
+    int alert;                     /* a ringtone */
     int channels;
     int closed;
     struct cp_opus_decoder *opus;  /* NULL: LPCM. Receive thread only, as rs */
@@ -985,6 +986,7 @@ struct voice_stream *voice_stream_open(int type, const char *audio_type, int cod
     s->prompt = type == 101;
     s->out = s->prompt && !g_v.mic_open ? VQ_OUT_NAV : VQ_OUT_SDS;
     s->telephony = audio_type && strcmp(audio_type, "telephony") == 0;
+    s->alert = audio_type && strcmp(audio_type, "alert") == 0 && !s->prompt;
     s->channels = channels;
     if (codec == VOICE_OPUS) {
         s->opus = cp_opus_decoder_open();
@@ -1106,18 +1108,27 @@ void voice_stream_lost(struct voice_stream *s, unsigned count)
 
 void voice_stream_close(struct voice_stream *s)
 {
+    char label[sizeof(s->label)];
+    unsigned long packets, silent, lost, concealed, bad;
     unsigned queued;
     if (!s)
         return;
     pthread_mutex_lock(&g_v.lock);
-    s->closed = 1;
+    /* Closed, the playback thread may free it as soon as the lock is given up: what is logged is copied first. */
+    memcpy(label, s->label, sizeof(label));
+    packets = s->packets;
+    silent = s->silent;
+    lost = s->lost;
+    concealed = s->concealed;
+    bad = s->bad;
     queued = s->count;
+    s->closed = 1;
     voice_wake_locked();
     pthread_mutex_unlock(&g_v.lock);
-    LOGI(TAG, "%s closed: %lu packets, %lu silent ones dropped, %u ms still queued (plays out)", s->label, s->packets,
-         s->silent, queued * 1000u / VQ_RATE);
-    if (s->lost || s->bad)
-        LOGI(TAG, "%s: %lu packets lost (%lu filled in), %lu not decoded", s->label, s->lost, s->concealed, s->bad);
+    LOGI(TAG, "%s closed: %lu packets, %lu silent ones dropped, %u ms still queued (plays out)", label, packets, silent,
+         queued * 1000u / VQ_RATE);
+    if (lost || bad)
+        LOGI(TAG, "%s: %lu packets lost (%lu filled in), %lu not decoded", label, lost, concealed, bad);
 }
 
 void voice_connection(int on)
@@ -1149,6 +1160,11 @@ void voice_hsct_mic(int mic_listed, int mic_state, int phone_bt)
 int voice_busy(void)
 {
     return g_v.started && (g_v.mic_open || g_v.out[VQ_OUT_SDS].busy);
+}
+
+int voice_mic_is_open(void)
+{
+    return g_v.started && g_v.mic_open;
 }
 
 void voice_nav_connection(int on)
@@ -1212,7 +1228,10 @@ struct survey {
 };
 
 /* g_v.lock held. Also unlinks closed, played-out streams into *dead and drops
- * audio that waited too long for the connection. */
+ * audio that waited too long for the connection. What is left of streams that
+ * are over goes too when it would play into a call or Siri after a late grant:
+ * a ringtone once the phone opens the mic, any other but a prompt while a call
+ * waits for the connection. */
 static void survey_locked(const struct vq_out *o, uint64_t now, int conn, struct survey *sv,
                           struct voice_stream **dead)
 {
@@ -1225,7 +1244,9 @@ static void survey_locked(const struct vq_out *o, uint64_t now, int conn, struct
             pp = &s->next;
             continue;
         }
-        if (!conn && s->count && now > s->last_enq_us && now - s->last_enq_us > WAIT_MAX_MS * 1000u) {
+        if (s->count &&
+            ((!conn && now > s->last_enq_us && now - s->last_enq_us > WAIT_MAX_MS * 1000u) ||
+             (s->closed && g_v.mic_open && (s->alert || (!conn && !s->prompt && g_v.mic_telephony))))) {
             s->expired += s->count;
             ring_drop(s, s->count);
         }
