@@ -1,5 +1,5 @@
 <?xml version='1.0' encoding='utf-8'?>
-<!-- IDs must match CPPlugin.cpp; those libcicplay fills (the Settings, Dark mode, Phones and pairing pages) also cpl_hmi.cpp. -->
+<!-- IDs must match CPPlugin.cpp; those libcicplay fills (the Settings, Dark mode, Mirroring format, Phones and pairing pages) also cpl_hmi.cpp. -->
 <pluginApps>
   <pluginApp applicationType="Multimedia" applicationWeight="0" text="Apple CarPlay">
     <actions>
@@ -35,6 +35,11 @@
       <raAction id="525" />
       <raAction id="526" />
       <hmiAction id="523" target="600" />
+      <raAction id="750" />
+      <raAction id="751" />
+      <raAction id="752" />
+      <raAction id="753" />
+      <hmiAction id="754" target="740" />
     </actions>
     <models>
       <raDataModel id="382" />
@@ -82,6 +87,15 @@
       <raDataModel id="670" />
       <raDataModel id="671" />
       <raDataModel id="672" />
+      <raDataModel id="756" />
+      <raDataModel id="757" />
+      <raDataModel id="758" />
+      <raDataModel id="759" />
+      <raDataModel id="760" />
+      <raDataModel id="761" />
+      <raBoolModel id="762" value="FALSE" />
+      <raBoolModel id="763" value="FALSE" />
+      <raBoolModel id="764" value="FALSE" />
       <raDataRequestModel id="430" modelType="vehicle.location" />
       <raDataRequestModel id="431" modelType="mmi.language" />
     </models>
@@ -104,6 +118,7 @@
           <checkbox id="603" action="522" model="561" textModel="552" />
           <checkbox id="606" action="526" model="566" textModel="555" />
           <button id="605" action="525" text="Dark mode" model="554" />
+          <button id="747" action="750" text="Mirroring format" model="756" />
           <label id="604" text="" model="553">
             <properties><property id="2" value="false" /></properties>
           </label>
@@ -154,6 +169,15 @@
           <label id="35" text="" model="399" />
         </components>
       </hmiState>
+      <hmiState id="740" text="Mirroring" textModel="757">
+        <components>
+          <radiobutton id="741" action="751" model="762" textModel="758" />
+          <radiobutton id="742" action="752" model="763" textModel="759" />
+          <radiobutton id="743" action="753" model="764" textModel="760" />
+          <separator id="744" />
+          <label id="745" text="" model="761" />
+        </components>
+      </hmiState>
       <terminalUI id="410" action="411" text="Apple CarPlay">
         <properties><property id="26" value="2,0,8" /></properties>
         <components />
@@ -169,6 +193,7 @@
       <actionEvent id="664" action="663" />
       <actionEvent id="407" action="404" />
       <actionEvent id="524" action="523" />
+      <actionEvent id="755" action="754" />
     </events>
   </pluginApp>
 </pluginApps>

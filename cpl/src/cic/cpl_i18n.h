@@ -227,6 +227,13 @@ static const struct cpl_tr kCplTr[] = {
     {CPL_MSG_DARK_IS_NIGHT, "Nacht|nuit|notte|noche|nacht|noite|noc|ночь|夜间"},
     {CPL_MSG_DARK_UNKNOWN, "unbekannt|inconnu|n.d.|sin datos|onbekend|sem dados|nieznane|н/д|未知"},
     {CPL_MSG_DARK_NEXT, "Ab der nächsten Verbindung|Dès la prochaine connexion|Dalla prossima connessione|Desde la próxima conexión|Vanaf de volgende verbinding|A partir da próxima ligação|Od następnego połączenia|Со следующего подключения|下次连接时生效"},
+    /* the "Mirroring format" row and page (the CIC shows some 15 letters of a title and 35 of a row) */
+    {CPL_MSG_FIT_TITLE, "Spiegelung|Recopie|Duplicazione|Duplicado|Spiegeling|Duplicação|Dublowanie|Повтор экрана|镜像比例"},
+    {CPL_MSG_FIT_ROW, "Spiegelungsformat: |Format de recopie : |Duplicazione: |Duplicado: |Spiegelformaat: |Formato da duplicação: |Proporcje dublowania: |Повтор экрана: |镜像比例："},
+    {CPL_MSG_FIT_ORIGINAL, "Original|D'origine|Originale|Original|Origineel|Original|Oryginalne|Исходный|原始"},
+    {CPL_MSG_FIT_WIDER, "Breiter|Plus large|Più largo|Más ancho|Breder|Mais largo|Szersze|Шире|较宽"},
+    {CPL_MSG_FIT_FULL, "Volle Breite|Pleine largeur|Larghezza intera|Ancho completo|Volle breedte|Largura total|Cała szerokość|Во всю ширину|全宽"},
+    {CPL_MSG_FIT_NEXT, "Ab der nächsten Spiegelung|Dès la prochaine recopie|Dalla prossima duplicazione|Desde el próximo duplicado|Vanaf de volgende spiegeling|A partir da próxima duplicação|Od następnego dublowania ekranu|Со следующего повтора экрана|下次镜像时生效"},
 };
 
 /* Group 3, only in libcicplay.so: the settings page (the Settings button). Laid out like group 1: a line per

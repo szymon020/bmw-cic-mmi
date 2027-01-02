@@ -125,25 +125,43 @@ touches; if it cannot be written, the mark stays on the choice before.
 "With lights on" and "At night" need the car's signals. The line under the choices shows what the car says now.
 They are read on every CIC version CarPlay supports; in a car they have been tested on `B1107-501-1123B`.
 
+## Screen mirroring
+
+In a wireless session the iPhone's Control Center lists the CIC as `<name> Mirror` under Screen Mirroring. With the iPhone
+held sideways its screen is narrower than the CIC's, so there are black bars at its sides. Settings' **Mirroring format**
+opens a page with three choices:
+
+- **Original** (default): the whole iPhone screen, about 1040 of the CIC's 1280 columns wide.
+- **Wider**: about 1160 columns; a tenth of the height is cut off, half of it at the top and half at the bottom.
+- **Full width**: all 1280 columns; about a fifth of the height is cut off.
+
+The choice counts from the next time mirroring is started on the iPhone; CarPlay stays connected. An upright iPhone and
+CarPlay itself look the same with every choice. The wider two give the CIC's video processor more to decode, so fast
+pictures may run less smoothly. The figures are those of an iPhone with a 19.5:9 screen; an iPad or an iPhone with a Home
+button loses more. `cicplay.log` has the box offered (`mirroring format`), each size the iPhone sends (`SPS:`) and what
+was cut (`mirroring:`).
+
 ## Settings on the CIC (Settings button)
 
 The CarPlay page has four buttons, Connect, Disconnect, Phones and **Settings**, then a blank line and the status line
 ("Waiting" while there is nothing else to say). Settings opens a page with three rows, each with BMW's own checkbox, and
-the **Dark mode** row (see [Dark mode](#dark-mode)): pushing a checkbox row switches it on or off, and the page stays
-open. Back goes to the CarPlay page:
+the **Dark mode** and **Mirroring format** rows, which open their pages (see [Dark mode](#dark-mode) and
+[Screen mirroring](#screen-mirroring)): pushing a checkbox row switches it on or off, and the page stays open. Back goes
+to the CarPlay page:
 
 | Row | File in `/mnt/hbdebug/cpl` | Takes effect |
 | --- | --- | --- |
 | Logging | `logs.on` (on) | `plugin.log` at once, the session's logs (`cicplay.log` and the rest) from the next Connect |
 | Auto-open | `autostart.off` (off) | at once |
 | CIC messages | `popups.on` (on) | the next time CarPlay is shown (see [below](#cic-messages-over-carplay)) |
+| Mirroring format | `mirror_fit.txt` (`original`, `wider` or `full`) | the next time screen mirroring is started |
 
 The tick is how the setting really is: if its file cannot be written or removed, the setting and its tick stay as they
 were and the line under the rows says "Not saved". If auto-open cannot run, its row says why: "Auto-open (crash)",
 "(noHMI)", "(noUSB)" or "(pause)"; after a crash and while paused its tick is off. Auto-open is the
 same switch as **Auto-open** in the install menu's **Config**. Everything else is set from the stick (the install menu or
-[`CPLSET/`](#settings-on-the-stick-cplset)). A stick installed later also sets these three: `autostart.off` as the stick
-has it, `logs.on` and `popups.on` only when the stick has them.
+[`CPLSET/`](#settings-on-the-stick-cplset)). A stick installed later also sets these four: `autostart.off` as the stick
+has it, `logs.on`, `popups.on` and `mirror_fit.txt` only when the stick has them.
 
 The page is a plain RHMI state. Its rows are `checkbox` components: `model` is a `raBoolModel` (the tick, sent with
 `PluginApp::updateModel(unsigned, bool)`), `textModel` the text. HmiMain does not move the tick when a row is pushed, it
@@ -173,6 +191,7 @@ have is removed from the CIC, but not `nosvs.on` on a CIC without the voice cont
 | `logs.on` | **Logging**, see [Settings](#settings-on-the-cic-settings-button). The stick has one. Past 4 MB a log becomes `<name>.old`, in place of the one before, and a new one begins | off |
 | `autostart.off` | **Auto-open** off, see [Settings](#settings-on-the-cic-settings-button). A stick without it turns Auto-open on | Auto-open on |
 | `popups.on` | [CIC messages over CarPlay](#cic-messages-over-carplay) | off |
+| `mirror_fit.txt` | [Mirroring format](#screen-mirroring): `original`, `wider` or `full` | `original` |
 | `apnnav.on` | the experimental navigation prompts on Asian CICs, see [Troubleshooting](#troubleshooting) | off |
 | `nosvs.on` | makes the CIC act as if its voice control FSC (`00170001.swt`) were there; the `SVS` coding is still needed. The installer creates it by itself on a CIC without that file (`CPLINSTALL.TXT`: `SVS_FSC_MISSING`, then `SWITCH_AUTO nosvs.on`, or `SWITCH_KEEP nosvs.on` when an empty one is there already) | off |
 | `switches.list` | file names, one per line, that follow the stick both ways as above. Without it `maxfps.txt` and `autostart.off` are not copied at all | (stays on the stick) |
@@ -196,9 +215,9 @@ runs as without it, and `plugin.log` says `no popups over CarPlay`.
 
 ## Languages
 
-The CarPlay page follows the language set on the CIC: the button labels, the status line and the Settings, "Dark mode"
-and "Phones" pages with their titles are shown in English, German, French, Italian, Spanish, Dutch, Portuguese, Polish, Russian,
-Simplified Chinese (mmi.language 11; any other language, including Traditional Chinese: English).
+The CarPlay page follows the language set on the CIC: the button labels, the status line and the Settings, "Dark mode",
+"Mirroring" and "Phones" pages with their titles are shown in English, German, French, Italian, Spanish, Dutch,
+Portuguese, Polish, Russian, Simplified Chinese (mmi.language 11; any other language, including Traditional Chinese: English).
 CPPlugin.so looks once a second, and when the page opens, at which language HmiMain shows its own menus in, so a
 language that is known late or changed shows up while the page is open. It finds this through HmiMain's exported symbols
 (`TextDatabaseSubsystem::m_pInstance` and the vtables of the objects behind it), not by address, and checks the objects'

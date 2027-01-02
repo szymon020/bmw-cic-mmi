@@ -38,6 +38,8 @@ struct ap_mirror_callbacks {
     /* A mirroring session completed SETUP #1 (on 1, before GET /info and RECORD) or ended (on 0).
      * Runs on the connection's thread; 1 on the first active session, 0 when the last ends. Optional. */
     void (*session)(void *user, int on);
+    /* The width to offer now, asked at every GET /info that lists the display. NULL: the config's. */
+    int (*display_width)(void *user);
     /* A mirroring stream connected (on 1) or ended (on 0). On the stream's thread; never two streams at once. */
     void (*stream)(void *user, int on);
     /* The stream's avcC, at its start and at every size change. */

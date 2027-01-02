@@ -141,6 +141,8 @@ int cicplay_l1_auto_end(void);
 int cicplay_take_request_ui(void);
 int cicplay_call_state(void);
 void cicplay_night(int);
+int cicplay_mirror_fit_file(void);
+void cicplay_mirror_fit(int);
 void cicplay_screen_visible(int);
 }
 
@@ -159,6 +161,8 @@ enum {
 };
 #else
 extern "C" void cicplay_night(int);   /* the test's, in place of libcicplay's */
+extern "C" int cicplay_mirror_fit_file(void);
+extern "C" void cicplay_mirror_fit(int);
 #endif /* !CPL_HMI_HOST_TEST */
 /* enum airplay_button values (src/airplay/airplay.h), passed through cicplay_input. */
 enum { AP_BUTTON_SELECT = 0, AP_BUTTON_HOME = 1, AP_BUTTON_BACK = 2,
@@ -753,6 +757,7 @@ static void visible_event(int vis) {
 #include "ptt_stock.h"
 #include "mfl_roller.h"
 #include "dark_mode.h"
+#include "mirror_fit.h"
 #include "dark_builds.h"
 #include "svs_language.h"
 #include "svs_builds.h"
@@ -6978,6 +6983,7 @@ static int ao_set(int on) {
 /* ---------------- Settings button and its page (CPPlugin.xml 520..526, 550..561, 566, 600..606) ---------------- */
 /* Main page: Settings (action 520) opens page 600 with its actionEvent (triggerEvent, as page 410 is): Logging (521)
  * Auto-open (522) and CIC messages (526, popups.on), one press on or off, Dark mode (525, "Dark mode: <choice>"), which opens the "Dark mode" page,
+ * Mirroring format (750, its choice too), which opens its page,
  * and a note that is only there when a change could not be saved. The rows switched by a press are
  * BMW's checkboxes: model is a raBoolModel, the tick, textModel the text. HmiMain does not move the tick on a press, it
  * only shows the model, so the tick is what this code last sent: how the setting really is. The page's title is its
@@ -7006,6 +7012,92 @@ static unsigned set_auto_why(char* b, unsigned n, unsigned cap) {
     n = cpl_set_put(b, n, cap, w, g_lang);
     return put_cap(b, n, cap, ")");
 }
+/* ---- "Mirroring format" (mirror_fit.h; CPPlugin.xml 740..764): its row in Settings, and the page that opens with one radio
+ * button for each choice, ticked as those of the "Dark mode" page are. The page stays open after a choice. Its file is
+ * written by fit_writer, a thread of its own, so a sleeping HDD does not hold up the HMI; should that fail, the choice goes
+ * back to the one in the file and the line under the buttons says so. ---- */
+enum {
+    SET_FIT = 20,                                                              /* 750: the row; 751..753: 21..23, the choices */
+    FIT_M_ROW = 756, FIT_M_TITLE = 757, FIT_M_TEXT = 758, FIT_M_LINE = 761, FIT_T_FIRST = 762, FIT_EV_PAGE = 755
+};
+static const char* const kFitText[FIT_MODES] = {CPL_MSG_FIT_ORIGINAL, CPL_MSG_FIT_WIDER, CPL_MSG_FIT_FULL};
+static volatile int g_fit = FIT_ORIGINAL, g_fit_failed = 0;
+static unsigned long g_fit_mtx[16];
+static volatile int g_fit_mtx_ready = 0;
+static int g_fit_want = -1, g_fit_busy = 0;   /* under g_fit_mtx: the choice waiting for fit_writer, -1 none; it runs */
+static volatile unsigned g_fit_gen = 0;
+
+static void fit_row(void* app) {
+    char b[128]; unsigned n = tr_append(b, 0, sizeof b, CPL_MSG_FIT_ROW);
+    b[tr_append(b, n, sizeof b, kFitText[g_fit])] = 0;
+    ui(app, FIT_M_ROW, b);
+}
+/* By the HMI thread and fit_writer: as set_show. */
+static void fit_page(void* app) {
+    char b[128]; unsigned gen;
+    if (!app) return;
+    ++g_fit_gen;
+    do {
+        gen = g_fit_gen;
+        fit_row(app);
+        ui_tr(app, FIT_M_TITLE, CPL_MSG_FIT_TITLE);
+        for (int m = 0; m < FIT_MODES; ++m) {
+            unsigned n = host_tick(app, FIT_T_FIRST + m, m == g_fit) || m != g_fit ? 0 : put_cap(b, 0, sizeof b, "* ");
+            b[tr_append(b, n, sizeof b, kFitText[m])] = 0;
+            ui(app, FIT_M_TEXT + m, b);
+        }
+        if (g_fit_failed) { b[cpl_set_put(b, 0, sizeof b, CPL_S_NOT_SAVED, g_lang)] = 0; ui(app, FIT_M_LINE, b); }
+        else ui_tr(app, FIT_M_LINE, CPL_MSG_FIT_NEXT);
+    } while (gen != g_fit_gen);
+}
+/* Written beside the old one first: a power cut leaves one or the other. */
+static int fit_save(int fit) {
+    const char* w = fit_word(fit); int n = 0, ok;
+    while (w[n]) ++n;
+    int f = open(CPL_MIRROR_FIT_TXT ".new", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (f < 0) return 0;
+    ok = write(f, w, n) == n; fsync(f); close(f);
+    return ok && rename(CPL_MIRROR_FIT_TXT ".new", CPL_MIRROR_FIT_TXT) == 0;
+}
+static void* fit_writer(void*) {
+    for (;;) {
+        pthread_mutex_lock(g_fit_mtx);
+        int fit = g_fit_want; g_fit_want = -1;
+        if (fit < 0) g_fit_busy = 0;
+        pthread_mutex_unlock(g_fit_mtx);
+        if (fit < 0) return 0;
+        int ok = fit_save(fit);
+        clog_val(ok ? "settings: written, mirroring format" : "settings: NOT written, mirroring format", fit);
+        if (!ok) fit = cicplay_mirror_fit_file();
+        pthread_mutex_lock(g_fit_mtx);
+        int last = g_fit_want < 0;            /* a later choice: only its result counts */
+        if (last) { g_fit = fit; g_fit_failed = !ok; cicplay_mirror_fit(fit); }
+        pthread_mutex_unlock(g_fit_mtx);
+        if (last) fit_page(g_app);
+    }
+}
+static void fit_set(int fit) {
+    int start = 0;
+    clog_val("mirroring format chosen (0 original, 1 wider, 2 full width)", fit);
+    if (g_fit_mtx_ready) {
+        pthread_mutex_lock(g_fit_mtx);
+        g_fit = fit; g_fit_failed = 0; g_fit_want = fit;
+        cicplay_mirror_fit(fit);
+        if (!g_fit_busy) g_fit_busy = start = 1;
+        pthread_mutex_unlock(g_fit_mtx);
+        if (!start || spawn(&fit_writer) == 0) return;
+        pthread_mutex_lock(g_fit_mtx); g_fit_busy = 0; g_fit_want = -1; pthread_mutex_unlock(g_fit_mtx);
+    }
+    clog("settings: mirroring format NOT written, no thread for it");
+    g_fit = cicplay_mirror_fit_file(); g_fit_failed = 1;
+    cicplay_mirror_fit(g_fit);
+}
+/* Settings opens: what the file says, unless it is older than the choice still being written. */
+static void fit_read() {
+    int busy = 0;
+    if (g_fit_mtx_ready) { pthread_mutex_lock(g_fit_mtx); busy = g_fit_busy; pthread_mutex_unlock(g_fit_mtx); }
+    if (!busy) g_fit = cicplay_mirror_fit_file();
+}
 static void set_send(void* app) {
     char b[200];
     b[cpl_word_put(b, 0, sizeof b, CPL_W_BTN_SETTINGS, g_lang)] = 0;
@@ -7023,6 +7115,7 @@ static void set_send(void* app) {
     n = tr_append(b, 0, sizeof b, CPL_MSG_DARK_ROW);
     b[tr_append(b, n, sizeof b, kDarkText[g_dark_mode])] = 0;
     ui(app, SET_M_DARK, b);
+    fit_row(app);
     b[g_set_failed ? cpl_set_put(b, 0, sizeof b, CPL_S_NOT_SAVED, g_lang) : put_cap(b, 0, sizeof b, " ")] = 0;
     ui(app, SET_M_NOTE, b);
 }
@@ -7081,12 +7174,13 @@ static int popups_set(int on) {
     clog(on ? "CIC messages over CarPlay on" : "CIC messages over CarPlay off");
     return 1;
 }
-/* CPPlugin.so's onSetting: i 0..2 = action - 520, 3 = action 525, 4 = 526. Returns 1 when CPPlugin.so is to switch logging (its
- * file and flag). */
+/* CPPlugin.so's onSetting: i 0..2 = action - 520, 3 = action 525, 4 = 526, 20..23 = 750..753. Returns 1 when CPPlugin.so is to
+ * switch logging (its file and flag). */
 static int set_action(void* app, int i) {
     if (i == 0) {
         set_read();
         dark_set(dark_file());
+        fit_read();
         g_set_auto = !ao_is_off(); g_set_failed = 0; g_set_shown = 1;
         set_show(app);
         host_trigger(app, SET_EV_PAGE);
@@ -7097,6 +7191,17 @@ static int set_action(void* app, int i) {
     if (i == 3) {                 /* Dark mode: its page */
         hmi_on_dark(app, CPL_DARK_SHOW);
         host_trigger(app, DARK_EV_PAGE);
+        return 0;
+    }
+    if (i == SET_FIT) {           /* Mirroring format: its page */
+        g_fit_failed = 0;
+        fit_page(app);
+        host_trigger(app, FIT_EV_PAGE);
+        return 0;
+    }
+    if (i > SET_FIT) {
+        fit_set(i - SET_FIT - 1);
+        fit_page(app);
         return 0;
     }
     if (i == 4) {                 /* CIC messages */
@@ -7445,6 +7550,7 @@ extern "C" const cpl_hmi_ops* cicplay_hmi_bind(const cpl_hmi_host* host) {
     if (!g_gps_mtx_ready) g_gps_mtx_ready = (pthread_mutex_init(g_gps_mtx, 0) == 0);
     if (!g_ui_mtx_ready) g_ui_mtx_ready = (pthread_mutex_init(g_ui_mtx, 0) == 0);
     if (!g_dsp_mtx_ready) g_dsp_mtx_ready = (pthread_mutex_init(g_dsp_mtx, 0) == 0);
+    if (!g_fit_mtx_ready) g_fit_mtx_ready = (pthread_mutex_init(g_fit_mtx, 0) == 0);
     if (!g_stray_mtx_ready) g_stray_mtx_ready = (pthread_mutex_init(g_stray_mtx, 0) == 0);
     if (!g_dsp_mtx_ready || !g_stray_mtx_ready) clog("[cpl.dsp.no_mutex] the DSP link's lock could not be made: its threads run unlocked");
     if (g_ui_mtx_ready) {
@@ -7480,7 +7586,7 @@ extern "C" void cicplay_hmi_lang(int cic_lang) {
     clog_val("texts: page language (0 en, 1 de, 2 fr, 3 it, 4 es, 5 nl, 6 pt, 7 pl, 8 ru, 9 zh)", lang);
     void* app = g_app;
     if (!app) return;
-    if (g_set_shown) set_show(app);
+    if (g_set_shown) { set_show(app); fit_page(app); }
     status_resend(app);
 }
 
@@ -7491,10 +7597,10 @@ extern "C" void cicplay_hmi_status(void* app, const char* en) {
     else status_remember(en);
 }
 
-/* The Settings button and its rows (CPPlugin.so's onSetting, HMI thread): i = action id - 520, 3 for 525, 4 for 526. Returns 1 when
+/* The Settings button and its rows (CPPlugin.so's onSetting, HMI thread): i = action id - 520, 3 for 525, 4 for 526, 20..23 for 750..753. Returns 1 when
  * CPPlugin.so is to switch logging on or off itself (it owns logs.on and its own flag). */
 extern "C" int cicplay_hmi_settings(void* app, int i) {
-    return app && i >= 0 && i < SET_ACTIONS ? set_action(app, i) : 0;
+    return app && ((i >= 0 && i < SET_ACTIONS) || (i >= SET_FIT && i <= SET_FIT + FIT_MODES)) ? set_action(app, i) : 0;
 }
 
 /* Run a one-shot callback on HmiMain's HMI thread through the executor (used by CPPlugin.so to load its HDD XML

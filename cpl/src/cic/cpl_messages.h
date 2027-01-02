@@ -99,6 +99,14 @@
 #define CPL_MSG_DARK_IS_NIGHT "night"
 #define CPL_MSG_DARK_UNKNOWN "not known"
 #define CPL_MSG_DARK_NEXT "From the next Connect"
+/* ---- "Mirroring format" (plugin/mirror_fit.h): its page's title, its row in Settings (with the choice), its page's radio
+ * buttons and the line under them (or CPL_MSG_S_NOT_SAVED) ---- */
+#define CPL_MSG_FIT_TITLE "Mirroring"
+#define CPL_MSG_FIT_ROW "Mirroring format: "
+#define CPL_MSG_FIT_ORIGINAL "Original"
+#define CPL_MSG_FIT_WIDER "Wider"
+#define CPL_MSG_FIT_FULL "Full width"
+#define CPL_MSG_FIT_NEXT "From the next screen mirroring"
 
 /* ---- Talking to the CIC ---- */
 #define CPL_MSG_CIC_NOT_RESPONDING_RETRY "Not responding, try again"

@@ -393,7 +393,8 @@ static struct ap_pl *info_plist(const struct ap_mirror *m, const struct ap_rtsp_
         ap_pl_free(q);
         return res;
     }
-    LOGI(TAG, "GET /info full display=%dx%d@%d (body=%zu content-type=%s)", m->cfg.width_px, m->cfg.height_px,
+    int width_px = m->cb.display_width ? m->cb.display_width(m->user) : m->cfg.width_px;
+    LOGI(TAG, "GET /info full display=%dx%d@%d (body=%zu content-type=%s)", width_px, m->cfg.height_px,
          m->cfg.max_fps, req->body_len, type ? type : "-");
     ap_pl_set(res, "deviceID", ap_pl_str(m->device_id));
     ap_pl_set(res, "macAddress", ap_pl_str(m->device_id));
@@ -414,9 +415,9 @@ static struct ap_pl *info_plist(const struct ap_mirror *m, const struct ap_rtsp_
     ap_pl_set(d, "uuid", ap_pl_str("e5f7a68d-7b0f-4305-984b-974f677a150b"));
     ap_pl_set(d, "widthPhysical", ap_pl_uint(0));
     ap_pl_set(d, "heightPhysical", ap_pl_uint(0));
-    ap_pl_set(d, "width", ap_pl_uint((uint64_t)m->cfg.width_px));
+    ap_pl_set(d, "width", ap_pl_uint((uint64_t)width_px));
     ap_pl_set(d, "height", ap_pl_uint((uint64_t)m->cfg.height_px));
-    ap_pl_set(d, "widthPixels", ap_pl_uint((uint64_t)m->cfg.width_px));
+    ap_pl_set(d, "widthPixels", ap_pl_uint((uint64_t)width_px));
     ap_pl_set(d, "heightPixels", ap_pl_uint((uint64_t)m->cfg.height_px));
     ap_pl_set(d, "rotation", ap_pl_bool(false));
     ap_pl_set(d, "refreshRate", ap_pl_real(1.0 / 60.0));

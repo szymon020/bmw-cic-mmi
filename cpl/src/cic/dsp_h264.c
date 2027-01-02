@@ -363,12 +363,14 @@ int dsp_sps_parse(const uint8_t *nal, size_t len, struct dsp_sps *s)
         (void)u1(&r); /* mb_adaptive_frame_field_flag */
     s->height_mbs *= 2 - s->frame_mbs_only;
     (void)u1(&r); /* direct_8x8_inference_flag */
+    s->crop_at = (unsigned)r.pos;
     if (u1(&r)) {
-        crop_l = ue(&r);
-        crop_r = ue(&r);
-        crop_t = ue(&r);
-        crop_b = ue(&r);
+        s->crop[0] = crop_l = ue(&r);
+        s->crop[1] = crop_r = ue(&r);
+        s->crop[2] = crop_t = ue(&r);
+        s->crop[3] = crop_b = ue(&r);
     }
+    s->crop_end = (unsigned)r.pos;
     if (r.err)
         return -1;
     sub_w = s->chroma_format_idc == 1 || s->chroma_format_idc == 2 ? 2 : 1;
@@ -383,6 +385,91 @@ int dsp_sps_parse(const uint8_t *nal, size_t len, struct dsp_sps *s)
     if (sub_h * (crop_t + crop_b) < s->height)
         s->height -= sub_h * (crop_t + crop_b);
     return 0;
+}
+
+/* ---- bit writer: a NAL unit's payload, with its emulation prevention bytes ---- */
+struct bitw {
+    uint8_t *p;
+    size_t n, cap;
+    unsigned acc, bits, zeros;
+    int err;
+};
+
+static void w1(struct bitw *w, unsigned v)
+{
+    w->acc = (w->acc << 1) | (v & 1u);
+    if (++w->bits < 8)
+        return;
+    if (w->n + 2 > w->cap) {
+        w->err = 1;
+    } else {
+        if (w->zeros >= 2 && w->acc <= 3) {
+            w->p[w->n++] = 3;
+            w->zeros = 0;
+        }
+        w->p[w->n++] = (uint8_t)w->acc;
+        w->zeros = w->acc ? 0 : w->zeros + 1;
+    }
+    w->acc = w->bits = 0;
+}
+
+static void wue(struct bitw *w, unsigned v)
+{
+    int n = 0, i;
+    for (v++; v >> n > 1; n++)
+        w1(w, 0);
+    for (i = n; i >= 0; i--)
+        w1(w, v >> i);
+}
+
+size_t dsp_sps_middle(const uint8_t *nal, size_t len, unsigned rows, uint8_t *out, size_t cap, const char **why)
+{
+    struct dsp_sps s;
+    struct bits r;
+    struct bitw w;
+    size_t end;
+    unsigned cut;
+    *why = "not parsed";
+    if (len > sizeof(r.b) || dsp_sps_parse(nal, len, &s))
+        return 0;
+    bits_init(&r, nal, len);
+    for (end = r.n * 8; end && !(r.b[(end - 1) >> 3] >> (7 - ((end - 1) & 7)) & 1); end--)
+        ;                       /* up to and with rbsp_stop_one_bit */
+    if (end < s.crop_end + 2)   /* the VUI flag and the stop bit at least */
+        return 0;
+    *why = "not 8-bit 4:2:0 progressive";
+    if (s.chroma_format_idc != 1 || s.bit_depth_luma != 8 || s.bit_depth_chroma != 8 || !s.frame_mbs_only)
+        return 0;
+    *why = "cropped by the phone";
+    if (s.crop[0] || s.crop[2] || s.width != s.width_mbs * 16 - 2 * s.crop[1] ||
+        s.height != s.height_mbs * 16 - 2 * s.crop[3])
+        return 0;
+    *why = "upright";
+    if (s.height > s.width)
+        return 0;
+    *why = "not too high";
+    if (s.height <= rows || ((s.height - rows) & 1))
+        return 0;
+    *why = "no room";
+    if (!cap)
+        return 0;
+    cut = (s.height - rows) / 2;
+    memset(&w, 0, sizeof(w));
+    w.p = out;
+    w.cap = cap;
+    w.p[w.n++] = nal[0];
+    for (r.pos = 0; r.pos < s.crop_at;)
+        w1(&w, u1(&r));
+    w1(&w, 1);
+    wue(&w, 0);
+    wue(&w, s.crop[1]);
+    wue(&w, cut / 2);
+    wue(&w, s.crop[3] + cut - cut / 2);
+    for (r.pos = s.crop_end; r.pos < end;)
+        w1(&w, u1(&r));
+    while (w.bits)
+        w1(&w, 0);
+    return w.err ? 0 : w.n;
 }
 
 int dsp_pps_cabac(const uint8_t *nal, size_t len)

@@ -135,6 +135,7 @@ enum {
     MODEL_BTN_FIRST = 440,   /* 440..443: button labels, in CPL_W_BTN_* order */
     ACTION_SET_FIRST = 520, ACTION_SET_ROWS = 3,   /* 520..522: Settings and its rows (cicplay_hmi_settings 0..2) */
     ACTION_SET_MORE = 525, ACTION_SET_COUNT = 5,   /* 525 Dark mode, 526 CIC messages: cicplay_hmi_settings 3, 4 */
+    ACTION_FIT_FIRST = 750, SET_FIT = 20, SET_FIT_ROWS = 4,   /* 750..753 Mirroring format and its page's choices: 20..23 */
     PAGE_MAIN = 20, PAGE_MAIN_FIRST = 21,
     CP_SCREEN = 410, CP_KEYS = 411,
     CP_EVENT_VISIBLE = 11, CP_PARAM_VISIBLE = 23,
@@ -957,9 +958,9 @@ static void sh_logs_toggle(void* obj) {
     }
     if (sh_hmi) sh_hmi->on_logs(obj, sh_logs);   /* redraws the settings list */
 }
-/* The Settings button and its rows (CPPlugin.xml 520..522, 525, 526): all of it in libcicplay (cicplay_hmi_settings), loaded
+/* The Settings button and its rows (CPPlugin.xml 520..522, 525, 526, 750..753): all of it in libcicplay (cicplay_hmi_settings), loaded
  * here as Connect does. Each action's handler object is its own byte of sh_set_obj, so one stub tells them apart. */
-static unsigned char sh_set_obj[ACTION_SET_COUNT];
+static unsigned char sh_set_obj[SET_FIT + SET_FIT_ROWS];
 static bool onSetting(void* obj, const bmw::Parcel&) {
     void* app = sh_app;
     if (!app) return true;
@@ -1290,6 +1291,7 @@ extern "C" void* cpl_create(bmw::IDispatcher& dispatcher, const char* name,
         Handler h; h.object = &sh_set_obj[i]; h.stub = &onSetting;
         app->addHandler(i < ACTION_SET_ROWS ? ACTION_SET_FIRST + i : ACTION_SET_MORE + i - ACTION_SET_ROWS, h);
     }
+    for (int i = 0; i < SET_FIT_ROWS; ++i) { Handler h; h.object = &sh_set_obj[SET_FIT + i]; h.stub = &onSetting; app->addHandler(ACTION_FIT_FIRST + i, h); }
     for (int m = 0; m < DARK_MODES; ++m) { Handler h; h.object = &sh_dark_obj[m]; h.stub = &onDark; app->addHandler(ACTION_DARK_FIRST + m, h); }
     sh_add(app, ACTION_PHONES, &onPhones<CPL_PHONES_OPEN>);
     sh_add(app, ACTION_PHONE_LIST, &onPhoneRow);

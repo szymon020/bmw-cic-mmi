@@ -27,6 +27,9 @@ int video_dsp_request_key_frame(enum key_frame_reason reason);
  * time as video_frame or video_close. */
 struct video;
 int video_dsp_unread(const struct video *v);
+/* Before video_configure: of a landscape picture higher than rows only the middle rows are shown (screen mirroring fitted
+ * wider than it is). 0, and every newly opened video: the SPS goes to the DSP as it came. */
+void video_dsp_middle(struct video *v, unsigned rows);
 
 /* rgb_route.c, from cicplay.c's worker. waiting 1: CarPlay's screen stream is being asked back after screen mirroring
  * (airplay_screen_back), so the picture route neither gives up for "no picture" (rgb.dsp.no_picture) nor asks for key

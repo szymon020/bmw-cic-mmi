@@ -52,11 +52,11 @@
 #define DSP_VDD_NAL_WARN 0x38000u   /* 229,376 B (87.5% of vdd's 256 KiB ceiling) */
 #define DSP_VDD_NAL_MAX  0x40000u   /* 262,144 B (hard vdd single-NAL ceiling) */
 /* DM642 limits with dspload's coded-width gate raised to 1280 (0x81f199c4) and
- * the c64avc decoder (arena sized for 2400 MBs = 1280x480). Pictures wider
+ * the c64avc decoder (arena sized for 1280x1088 = 5440 MBs). Pictures wider
  * than 800 are squeezed by the shim into vdd's 720-wide frame; up to 800 the
  * left 720 columns are shown. */
 #define DSP_MAX_WIDTH 1280u
-#define DSP_MAX_MBS 2400u
+#define DSP_MAX_MBS 5440u
 #define DSP_VISIBLE_WIDTH 720u
 #define DSP_SQUEEZE_WIDTH 800u
 #define PARAM_MAX 256u
@@ -86,6 +86,7 @@ struct video {
     unsigned long long bytes;
     uint32_t max_frame, max_nal;
     uint32_t logged_drop;
+    unsigned middle;               /* rows shown of a landscape picture with more: the middle ones (0: all go to the DSP) */
     unsigned long same_cfg;        /* avcC the phone sent again unchanged: ring left as it was */
     unsigned long sei_sent;        /* RGB route bootstrap SEIs put in the ring (one per IDR) */
 
@@ -354,14 +355,16 @@ static void check_limits(const struct dsp_sps *s, int cabac)
 static int store_params(struct video *v, const uint8_t *sps, size_t nsps, const uint8_t *pps,
                         size_t npps)
 {
-    uint8_t avcc[DSP_VRING_CFGMAX];
+    uint8_t avcc[DSP_VRING_CFGMAX], mid[PARAM_MAX + 16];
+    const char *why = NULL;
     struct dsp_sps s;
-    size_t n;
+    size_t n, nmid;
     if (nsps > PARAM_MAX || npps > PARAM_MAX) {
         LOGE(TAG, "SPS %lu / PPS %lu bytes: too long", (unsigned long)nsps, (unsigned long)npps);
         return -1;
     }
-    n = dsp_avcc_build(sps, nsps, pps, npps, avcc, sizeof(avcc));
+    nmid = v->middle ? dsp_sps_middle(sps, nsps, v->middle, mid, sizeof(mid), &why) : 0;
+    n = dsp_avcc_build(nmid ? mid : sps, nmid ? nmid : nsps, pps, npps, avcc, sizeof(avcc));
     if (!n) {
         LOGE(TAG, "avcC of SPS %lu + PPS %lu bytes does not fit the ring's %u", (unsigned long)nsps,
              (unsigned long)npps, DSP_VRING_CFGMAX);
@@ -387,6 +390,13 @@ static int store_params(struct video *v, const uint8_t *sps, size_t nsps, const 
     }
     if (dsp_sps_parse(sps, nsps, &s) == 0) {
         check_limits(&s, dsp_pps_cabac(pps, npps));
+        if (nmid) {
+            LOGI(TAG, "mirroring: %ux%u cut to its middle %u rows (%u off the top)", s.width, s.height, v->middle,
+                 (s.height - v->middle) / 4 * 2);
+            s.height = v->middle;
+        } else if (v->middle) {
+            LOGI(TAG, "mirroring: %ux%u not cut: %s", s.width, s.height, why);
+        }
         v->ring->width = s.width;
         v->ring->height = s.height;
         l1_set_width(s.width);           /* narrower than 1280 (screen mirroring): L1's window cut and centred */
@@ -400,6 +410,12 @@ static int store_params(struct video *v, const uint8_t *sps, size_t nsps, const 
     LOGI(TAG, "avcC %lu bytes -> ring (gen %u, %ux%u)", (unsigned long)n,
          (unsigned)v->ring->cfg_gen, (unsigned)v->ring->width, (unsigned)v->ring->height);
     return 0;
+}
+
+void video_dsp_middle(struct video *v, unsigned rows)
+{
+    if (v)
+        v->middle = rows;
 }
 
 int video_configure(struct video *v, enum video_codec codec, const uint8_t *config, size_t len)

@@ -61,6 +61,7 @@
 #include "cpl_messages.h"
 #include "cpl_paths.h"
 #include "../plugin/dark_mode.h"
+#include "../plugin/mirror_fit.h"
 #include "dsp_hooks.h"
 #include "file_writer.h"
 #include "gps_time.h"
@@ -226,6 +227,8 @@ static long long g_hidden_since_ms = 0;
 static int g_hidden_took = 0;
 static volatile int g_session_new = 0;     /* another connection became the session: hidden_screen_tick starts over */
 static volatile int g_mirror_session = 0;  /* 1 between on_mirror_session(1) and on_mirror_session(0) */
+static volatile int g_mirror_fit = FIT_ORIGINAL;   /* the choice (mirror_fit.h) ... */
+static volatile int g_mirror_fit_now = FIT_ORIGINAL;   /* ... and the one the phone was offered: this mirroring session's */
 static long long g_mirror_end_ms = 0;      /* mono_ms() when mirroring ended while hidden (under g_lock) */
 void cicplay_l1_release(const char *why);  /* rgb_route.c: L1 handed back, the camera bound back (idempotent) */
 static volatile int g_want_key_frame = 0;  /* an IDR is needed: the decoder has no references (KEY_FRAME_NEED) */
@@ -388,6 +391,13 @@ static void media_close(struct session *s)
     audio_stop(a);
 }
 
+/* Caller holds g_video_lock. */
+static int mirror_configure(struct session *s)
+{
+    video_dsp_middle(s->video, g_mirror_fit_now == FIT_ORIGINAL ? 0 : CPL_HEIGHT);
+    return video_configure(s->video, VIDEO_H264, s->mirror_cfg, s->mirror_cfg_len);
+}
+
 /* Worker thread: applies the plugin's route request. */
 static void wake_init(void);
 static void media_apply(struct session *s)
@@ -422,7 +432,7 @@ static void media_apply(struct session *s)
         if (!s->video)
             LOGE(TAG, "video backend did not open");
         else if (g_mirror_live && s->mirror_cfg_len)
-            video_configure(s->video, VIDEO_H264, s->mirror_cfg, s->mirror_cfg_len);
+            mirror_configure(s);
         else if (!g_mirror_live && s->video_cfg_len)
             video_configure(s->video, VIDEO_H264, s->video_cfg, s->video_cfg_len);
         g_first_again = 0;
@@ -936,7 +946,7 @@ static void on_mirror_config(void *user, const uint8_t *avcc, size_t len)
     s->mirror_cfg_len = len;
     gop_clear();              /* frames of the old size: the IDR that follows starts again */
     if (s->video)
-        rc = video_configure(s->video, VIDEO_H264, avcc, len);
+        rc = mirror_configure(s);
     pthread_mutex_unlock(&g_video_lock);
     if (rc == 0)
         g_mirror_ready = 1;
@@ -1044,11 +1054,39 @@ static void on_mirror_session(void *user, int on)
     }
 }
 
+/* Settings' "Mirroring format": what is saved, and a choice, which counts from the next mirroring session. */
+int cicplay_mirror_fit_file(void)
+{
+    char word[16];
+    FILE *f = fopen(CPL_MIRROR_FIT_TXT, "r");
+    int n = f ? (int)fread(word, 1, sizeof(word), f) : 0;
+    if (f)
+        fclose(f);
+    return fit_of(word, n);
+}
+
+void cicplay_mirror_fit(int fit)
+{
+    g_mirror_fit = fit;
+}
+
+/* The phone asks for the display before each mirroring session, and may again in it. */
+static int on_mirror_width(void *user)
+{
+    (void)user;
+    if (!g_mirror_live)
+        g_mirror_fit_now = g_mirror_fit;
+    int fit = g_mirror_fit_now;
+    LOGI(TAG, "mirroring format %d (0 original, 1 wider, 2 full width): box %dx1040 offered", fit, fit_width(fit));
+    return fit_width(fit);
+}
+
 /* Starts the mirroring receiver and fills its two Bonjour services. Returns the number of services (0: none). */
 static int mirror_start(struct session *s, const struct airplay_config *ac, struct cp_mdns_extra extra[2])
 {
     static const struct ap_mirror_callbacks mcb = {
         .session = on_mirror_session,
+        .display_width = on_mirror_width,
         .stream = on_mirror_stream,
         .video_config = on_mirror_config,
         .video_frame = on_mirror_frame,
@@ -1065,8 +1103,10 @@ static int mirror_start(struct session *s, const struct airplay_config *ac, stru
     mc.storage_dir = CPL_STATE_DIR;
     mc.listen_address = ac->listen_address;
     /* Offer a square 1040x1040 box (above iOS's 720p floor) so 19.5:9 phones fit to 1040x480 in landscape
-     * and 480x1040 in portrait (which the DSP rotates 90 deg CCW to 1040x480), filling full 480px height. */
-    mc.width_px = ac->width_px >= 1040 ? 1040 : ac->width_px;
+     * and 480x1040 in portrait (which the DSP rotates 90 deg CCW to 1040x480), filling full 480px height.
+     * A wider box (mirror_fit.h, asked anew for every mirroring session: on_mirror_width) changes landscape only. */
+    g_mirror_fit = cicplay_mirror_fit_file();
+    mc.width_px = fit_width(g_mirror_fit);
     mc.height_px = 1040;
     mc.max_fps = ac->max_fps;
     g_mirror_live = 0;

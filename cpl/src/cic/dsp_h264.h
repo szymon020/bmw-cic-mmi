@@ -58,11 +58,20 @@ struct dsp_sps {
     unsigned poc_type, max_num_ref_frames, frame_mbs_only;
     unsigned width_mbs, height_mbs;   /* frame size in macroblocks */
     unsigned width, height;           /* after cropping */
+    unsigned crop[4];                 /* left, right, top, bottom as coded (4:2:0 progressive: 2 pixels each) */
+    unsigned crop_at, crop_end;       /* frame_cropping_flag and what follows its offsets: bits of the RBSP */
 };
 
 /* Parses an SPS NAL unit (with its 1-byte NAL header) up to the frame
  * cropping fields. 0 or -1 if it is not an SPS or ends early. */
 int dsp_sps_parse(const uint8_t *nal, size_t len, struct dsp_sps *sps);
+
+/* For a landscape picture higher than rows: writes the SPS again with the cropping that leaves the middle rows of it (an
+ * encoder's own cropping on the right and at the bottom stays). Everything else in the SPS is as it was, and so is the
+ * stream: only what the decoder gives out changes. Returns the new length, or 0 with *why if the SPS is to be used as
+ * it is: not parsed, not 8-bit 4:2:0 progressive, cropped on the left or at the top already, upright, not higher than
+ * rows, or no room in out. */
+size_t dsp_sps_middle(const uint8_t *nal, size_t len, unsigned rows, uint8_t *out, size_t cap, const char **why);
 
 /* Reads entropy_coding_mode_flag from a PPS NAL unit: 1 CABAC, 0 CAVLC, -1
  * malformed. */
